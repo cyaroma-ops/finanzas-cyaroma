@@ -13369,8 +13369,11 @@ async function renderDiariosPolizasVista() {
     const body = [], tipos = []; let tCargo = 0, tAbono = 0;
     documentos.forEach(d => {
       tipos.push('doc'); body.push([`${fechaCorta(d.fecha)} — ${d.referencia}${d.detalle ? ' — ' + d.detalle : ''} (${d.generacion})`, '', '', '', '']);
-      d.lineas.forEach(l => { tipos.push('linea'); body.push([l.cuenta, l.concepto || '', textoFacturaPdf({ colFactura: l.factura, colUuid: l.uuid }, true), l.cargo ? fmt(l.cargo) : '', l.abono ? fmt(l.abono) : '']); });
+      d.lineas.forEach(l => { tipos.push('linea'); body.push([l.cuenta, l.concepto || '', l.factura ?? '', l.cargo ? fmt(l.cargo) : '', l.abono ? fmt(l.abono) : '']); });
       tipos.push('total'); body.push(['TOTAL del documento', '', '', fmt(d.cargo), fmt(d.abono)]);
+      // 06.68 — el Folio fiscal (UUID) sale debajo del TOTAL del documento, una vez por UUID; si un documento trae varios UUID, cada uno lleva su folio
+      const porUuid = new Map(); d.lineas.forEach(l => { if (l.uuid) { if (!porUuid.has(l.uuid)) porUuid.set(l.uuid, new Set()); if (l.factura) porUuid.get(l.uuid).add(String(l.factura)); } });
+      if (porUuid.size) { tipos.push('folio'); body.push([[...porUuid].map(([u, fs]) => porUuid.size > 1 && fs.size ? `Folio fiscal (${[...fs].join(', ')}): ${u}` : `Folio fiscal: ${u}`).join('\n'), '', '', '', '']); }
       tCargo += d.cargo; tAbono += d.abono;
     });
     tipos.push('general'); body.push(['TOTAL GENERAL', '', '', fmt(tCargo), fmt(tAbono)]);
@@ -13378,16 +13381,18 @@ async function renderDiariosPolizasVista() {
       startY, margin: { left: margin, right: margin },
       head: [['Cuenta', 'Concepto o descripción', 'Factura o Nota', 'Cargo', 'Abono']],
       styles: { fontSize: 8, cellPadding: { top: 3, bottom: 3, left: 4, right: 4 }, overflow: 'linebreak' }, headStyles: { fillColor: [10, 31, 61] },
-      columnStyles: { 0: { cellWidth: 104 }, 1: { cellWidth: 564 - 104 - 84 - 84 - Math.max(pdfAnchoUuid(null, 7, true), 100) }, 2: { cellWidth: Math.max(pdfAnchoUuid(null, 7, true), 100) }, 3: { cellWidth: 84 }, 4: { cellWidth: 84 } },
+      columnStyles: { 0: { cellWidth: 104 }, 1: { cellWidth: 122 }, 2: { cellWidth: 170 }, 3: { cellWidth: 84 }, 4: { cellWidth: 84 } },
       rowPageBreak: 'avoid',
       didParseCell: (data) => {
         if (data.section === 'head') { alinearCifrasPdf(data, [3, 4]); return; }
         if (data.section !== 'body') return;
         const t = tiposFila[data.row.index], col = data.column.index;
-        if (col === 2 && (t === 'linea' || t === undefined)) data.cell.styles.fontSize = 7;
         if (typeof t === 'string' && t.startsWith('espacio:')) { data.cell.styles.cellPadding = 0; data.cell.styles.fillColor = false; data.cell.styles.minCellHeight = Number(t.slice(8)); data.cell.text = []; return; }
         if (t === 'doc') {
           data.cell.styles.fillColor = [226, 233, 244]; data.cell.styles.fontStyle = 'bold'; data.cell.styles.textColor = [10, 31, 61];
+          if (col === 0) data.cell.colSpan = 5; else data.cell.text = [];
+        } else if (t === 'folio') {
+          data.cell.styles.fontStyle = 'italic'; data.cell.styles.fontSize = 7.5; data.cell.styles.textColor = [90, 100, 120]; data.cell.styles.fillColor = [243, 246, 250];
           if (col === 0) data.cell.colSpan = 5; else data.cell.text = [];
         } else if (t === 'total' || t === 'general') {
           data.cell.styles.fontStyle = 'bold'; data.cell.styles.fillColor = t === 'general' ? [200, 214, 234] : [243, 246, 250];
@@ -13445,6 +13450,7 @@ async function renderLibroDiario() {
         <div class="field" style="margin-bottom:0;display:flex;align-items:flex-end;gap:8px;">
           <button class="btn btn-gold btn-sm" id="ldBuscar" style="flex:1;">Buscar</button>
           <button class="btn btn-ghost btn-sm" id="ldExportar">Excel</button>
+          <button class="btn btn-ghost btn-sm" id="ldPdf">PDF</button>
         </div>
       </div>
       <div id="ldResumen" style="background:#f7f9fc;border-radius:8px;padding:10px 14px;margin-bottom:12px;font-size:13px;"></div>
@@ -13492,6 +13498,26 @@ async function renderLibroDiario() {
     document.getElementById('ldLista').querySelectorAll('.ld-ver-documento').forEach(btn => btn.addEventListener('click', () => abrirOrigenDesdeDetalle(filas[Number(btn.dataset.idx)].origen, b.id)));
   };
   document.getElementById('ldBuscar').addEventListener('click', buscar);
+  document.getElementById('ldPdf').addEventListener('click', () => {   // 06.68 — PDF del Libro Diario con el mismo estilo (membrete, Folio fiscal, pie con versión)
+    if (!ultimoResultado || !ultimoResultado.filas.length) { toast('Primero busca un rango con movimientos.', 'error'); return; }
+    const desde = document.getElementById('ldDesde').value, hasta = document.getElementById('ldHasta').value;
+    const { filas, totalCargo, totalAbono } = ultimoResultado;
+    const { doc, margin, y } = iniciarPdfConEncabezado(b, `Libro Diario — ${fechaCorta(desde)} al ${fechaCorta(hasta)}`, { orientation: 'landscape' });
+    const total = doc.internal.pageSize.getWidth() - 2 * margin, wf = pdfAnchoUuid(doc, 7, false), fijos = 56 + 78 + 118 + 70 + 70;
+    doc.autoTable({
+      startY: y, margin: { left: margin, right: margin, bottom: 44 },
+      head: [['Fecha', 'Referencia', 'Cuenta', 'Concepto', 'Factura o Nota', 'Cargo', 'Abono']],
+      body: filas.map(f => [fechaCorta(f.fecha), f.referencia || '', f.cuenta || '', f.concepto || '', textoFacturaPdf(f, false), f.cargo ? fmt(f.cargo) : '', f.abono ? fmt(f.abono) : '']),
+      foot: [['TOTAL', '', '', '', '', fmt(totalCargo), fmt(totalAbono)]],
+      columnStyles: { 0: { cellWidth: 56 }, 1: { cellWidth: 78 }, 2: { cellWidth: 118 }, 3: { cellWidth: Math.max(total - fijos - wf, 90) }, 4: { cellWidth: wf }, 5: { cellWidth: 70, halign: 'right' }, 6: { cellWidth: 70, halign: 'right' } },
+      styles: { fontSize: 8, cellPadding: { top: 3, bottom: 3, left: 4, right: 4 }, overflow: 'linebreak' }, headStyles: { fillColor: [10, 31, 61] }, footStyles: { fillColor: [226, 233, 244], textColor: [10, 31, 61], fontStyle: 'bold' },
+      showFoot: 'lastPage', rowPageBreak: 'avoid',
+      didParseCell: (data) => { if (data.section === 'body' && data.column.index === 4) data.cell.styles.fontSize = 7; alinearCifrasPdf(data, [5, 6]); },
+    });
+    repPdfPies(doc);
+    doc.save(`Libro Diario - ${b.name} - ${desde} a ${hasta}.pdf`);
+    registrarAuditoria(b.id, 'exportar', 'Libro Diario', `PDF del ${desde} al ${hasta}`);
+  });
   document.getElementById('ldExportar').addEventListener('click', () => {
     if (!ultimoResultado || !ultimoResultado.filas.length) { toast('Primero busca un rango con movimientos.', 'error'); return; }
     const desde = document.getElementById('ldDesde').value, hasta = document.getElementById('ldHasta').value;
@@ -28970,7 +28996,7 @@ function busquedaPintar(cargandoServidor) {
 // El respaldo anterior por negocio (Excel/JSON) cubre solo 14 de estas tablas; este las cubre todas.
 // ============================================================================================================
 // Versión de la app: se muestra al final de Configuración y va también en index.html como app.js?v=… para que los navegadores (sobre todo el iPhone) bajen la copia nueva en cada entrega.
-const APP_VERSION = '2026-11-06.67';
+const APP_VERSION = '2026-11-06.68';
 // ===== Direcciones propias por pantalla (2026-11-05.3) ============================================================
 // /negocio/pantalla[/subvista][?mes=AAAA-MM]. La dirección se CONSTRUYE del estado de la app y el estado se RESTAURA de la dirección:
 // por eso Regresar/Adelante, recargar y abrir un enlace funcionan sin tocar cada pantalla. Solo se activa en la raíz del sitio.
