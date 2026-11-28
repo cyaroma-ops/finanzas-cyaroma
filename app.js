@@ -2263,7 +2263,7 @@ function pdfLayoutListado(d, cols, body, metas, avail, land, resumen) {
       const mide = (t, neg) => { const tx = String(t); const largo = medida(tx, neg); pl = Math.max(pl, largo); const pal = tx.split(' ').reduce((m, w) => Math.max(m, medida(w, neg)), 0); mn = Math.max(mn, pal); };
       mide(c.h, true); String(c.h).split(' ').forEach(w => { hd = Math.max(hd, medida(w, true)); });   // 06.63 — ninguna palabra del encabezado se parte nunca ("Estado")
       filas.forEach(x => { const neg = ['sub', 'total', 'gran'].includes(x.m.tipo); mide(textoDe(x.r[i]), neg); });
-      mn = c.num ? pl + 8 : (c.fecha ? pl : Math.min(mn, i === 0 ? 120 : 84)); pl = Math.min(pl, c.num ? pl : 230);   // las palabras de más de ~58 pt (correos, referencias) se parten; fechas e importes nunca
+      mn = c.num ? pl + 8 : (c.fecha ? pl : (pl <= 80 ? pl : Math.min(mn, i === 0 ? 120 : 84)));   // 06.67: texto corto (Moneda, Tipo, Estado…) siempre en un renglón pl = Math.min(pl, c.num ? pl : 230);   // las palabras de más de ~58 pt (correos, referencias) se parten; fechas e importes nunca
       duros.push((c.num ? mn : (c.fecha ? mn : Math.min(mn, Math.max(hd, 30)))) + PAD * 2 + 1); minimos.push(mn + PAD * 2); plenos.push(Math.max(pl + (c.num ? 8 : 0), mn) + PAD * 2);
     });
     const sumMin = minimos.reduce((a, b) => a + b, 0); total = sumMin;
@@ -2452,11 +2452,11 @@ function repFormalGenericoDeSeccion(sec, opts = {}) {
     if (ks.length) {
       const filaT = [];
       if (hoyTx) filaT.push({ tipo: 'texto', nivel: 0, celdas: [hoyTx] });
-      ks.filter(k => k.sub && /\d/.test(k.sub)).forEach(k => filaT.push({ tipo: 'texto', nivel: 0, celdas: [k.h + ': ' + k.sub] }));
+      ks.filter(k => k.sub).forEach(k => filaT.push({ tipo: 'texto', nivel: 0, celdas: [/\d/.test(k.sub) ? k.h + ': ' + k.sub : k.sub] }));
       liqSecs.push({ titulo: h3 ? genTexto(h3.textContent) : 'Liquidez', resumen: true, cols: ks.map(k => ({ h: k.h, num: true })), rows: [{ tipo: 'cuenta', nivel: 0, negr: false, celdas: ks.map(k => { const g = genNum(k.v); return g ? (g.pref ? g.pref + ' ' + repFormalCelda(g.x) : g.x) : k.v; }) }].concat(filaT) });
     }
     const lineas = [...liq.querySelectorAll('.liq-linea:not(.liq-head)')].filter(genVisible).map(l => { const q = l.cloneNode(true); q.querySelectorAll('a, button, .btn').forEach(x => x.remove()); return [...q.children].map(x => genTexto(x.textContent)); }).filter(r => r.length >= 4);
-    if (lineas.length) liqSecs.push({ titulo: '', cols: [{ h: 'Cuenta', num: false }, { h: 'Saldo', num: true }, { h: 'TC', num: true }, { h: 'En pesos', num: true }], rows: lineas.map(r => ({ tipo: 'cuenta', nivel: 0, negr: false, celdas: [r[0], (() => { const g = genNum(r[1]); return g ? (g.pref ? g.pref + ' ' + repFormalCelda(g.x) : g.x) : r[1]; })(), r[2], (() => { const g = genNum(r[3]); return g ? g.x : r[3]; })()] })) });
+    if (lineas.length) liqSecs.push({ titulo: '', cols: [{ h: 'Cuenta', num: false }, { h: 'Saldo', num: true }, { h: 'TC', num: true }, { h: 'En pesos', num: true }], rows: lineas.map(r => ({ tipo: 'cuenta', nivel: 0, negr: false, celdas: [r[0], (() => { const g = genNum(r[1]); return g ? (g.pref ? g.pref + ' ' + repFormalCelda(g.x) : g.x) : r[1]; })(), r[2], (() => { const g = genNum(r[3]); return g ? (g.x === 0 ? '0.00' : g.x) : r[3]; })()] })) });
   }
   const kpiTxt = (v) => { const c = v.cloneNode(true); c.querySelectorAll('br').forEach(x => x.replaceWith(' / ')); c.querySelectorAll('div').forEach(x => x.prepend(' · ')); return genTexto(c.textContent).replace(/ · ≈ ([^·]*?) al tipo de cambio de cada factura/gi, ' (≈ $1)').replace(/ al tipo de cambio de cada factura/gi, ''); };
   const kpis = [...sec.querySelectorAll('.kpi')].filter(genVisible).map(k => { const l = k.querySelector('.label'), v = k.querySelector('.value'); return l && v ? { h: genTexto(l.textContent), v: kpiTxt(v) } : null; }).filter(Boolean);
@@ -2501,6 +2501,7 @@ function repFormalGenericoDeSeccion(sec, opts = {}) {
       if (f.tipo === 'texto') return { tipo: 'texto', nivel: 0, celdas: [f.texto] };
       return { tipo: f.tipo, nivel: 0, negr: false, celdas: idx.map((i, j) => { const v = f.celdas[i] ? f.celdas[i].t : ''; if (v === '' || v === '-' || v === '—') return ''; if (cols[j].num) { if (/^(tc|tipo de cambio)$/i.test(cols[j].h)) return v; const g = genNum(v); return g === null ? v : (g.pref ? g.pref + ' ' + (g.x === 0 ? '0.00' : repFormalCelda(g.x)) : g.x); } if (cols[j].fecha && GEN_FECHA.test(v)) return { f: v }; return v; }) };
     });
+    if (t.closest('[id^="cdPanel"]')) return;   // 06.67 — «Cuentas y saldos iniciales» (Efectivo y Bancos) no se imprime, a petición del dueño
     const card = t.closest('.card'), h3 = card && card.querySelector('.card-head h3, h3, h4');
     const hoyH = card && [...card.querySelectorAll('.card-head .hint')].some(h => /^Al d[ií]a de hoy/i.test(genTexto(h.textContent)));
     if (hoyH && !t.classList.contains('tabla-operativa--ledger')) rows.unshift({ tipo: 'texto', nivel: 0, celdas: ['Al día de hoy'] });   // 06.66: se imprime como en pantalla
@@ -2541,6 +2542,11 @@ async function pantallaGenericaItem() {
   else return { kind: 'ninguno' };
   const formal = el ? repFormalGenericoDeSeccion(el, { fuera }) : null;
   if (!formal) return { kind: 'ninguno' };
+  if (nombre && sec === 'proveedores') formal.secciones.forEach(s => {   // 06.67: si la Referencia repite el número de factura, se imprime el nombre del proveedor
+    const ifa = (s.cols || []).findIndex(c => /^factura$/i.test(c.h)), ire = (s.cols || []).findIndex(c => /^referencia$/i.test(c.h));
+    if (ifa < 0 || ire < 0) return;
+    s.rows.forEach(r => { if (r.celdas && String(r.celdas[ire] ?? '').trim() && String(r.celdas[ire]).trim() === String(r.celdas[ifa] ?? '').trim()) r.celdas[ire] = nombre; });
+  });
   if (nombre) {   // estado de cuenta: el nombre sale una sola vez bajo el título; si la tarjeta lo repite como encabezado se quita, y el RFC pasa a la línea del nombre
     const norm = (x) => String(x || '').toLowerCase().replace(/\s+/g, ' ').trim();
     formal.secciones.forEach(s => { if (norm(s.titulo) === norm(nombre)) s.titulo = ''; });
@@ -13199,9 +13205,9 @@ async function renderAuxiliares() {
       head: [['Fecha','Documento','Concepto o descripción','Factura o Nota','Debe','Haber','Saldo']],
       body: [['','','Saldo inicial','','','',fmt(Math.abs(saldoInicialNeto))], ...filasConSaldo.map(f=>[fechaCorta(f.fecha), documentoAux(f), conceptoAux(f), textoFacturaPdf(f), f.cargo?fmt(f.cargo):'', f.abono?fmt(f.abono):'', fmt(Math.abs(f.saldo))])],
       foot: [['','TOTAL','','', fmt(totalDebe), fmt(totalHaber), fmt(Math.abs(saldoCorrido))]],
-      columnStyles: { 0: { cellWidth: 52 }, 1: { cellWidth: 86 }, 2: { cellWidth: 200 }, 3: { cellWidth: 170 }, 4: { cellWidth: 72, halign: 'right' }, 5: { cellWidth: 72, halign: 'right' }, 6: { cellWidth: 80, halign: 'right' } },
+      columnStyles: { 0: { cellWidth: 52 }, 1: { cellWidth: 86 }, 2: { cellWidth: 732 - 52 - 86 - 72 - 72 - 80 - pdfAnchoUuid(doc, 7, false) }, 3: { cellWidth: pdfAnchoUuid(doc, 7, false) }, 4: { cellWidth: 72, halign: 'right' }, 5: { cellWidth: 72, halign: 'right' }, 6: { cellWidth: 80, halign: 'right' } },
       styles: { fontSize: 8, cellPadding: { top: 3, bottom: 3, left: 4, right: 4 } }, headStyles: { fillColor: [10,31,61] },
-      didParseCell: (data) => alinearCifrasPdf(data, [4, 5, 6]), // encabezado, cifras y total a la derecha
+      didParseCell: (data) => { if (data.section === 'body' && data.column.index === 3) data.cell.styles.fontSize = 7; alinearCifrasPdf(data, [4, 5, 6]); }, // encabezado, cifras y total a la derecha
     });
     doc.save(`Auxiliar - ${cuenta?.nombre} - ${b.name} - ${sufijoArchivo}.pdf`);
   });
@@ -13363,7 +13369,7 @@ async function renderDiariosPolizasVista() {
     const body = [], tipos = []; let tCargo = 0, tAbono = 0;
     documentos.forEach(d => {
       tipos.push('doc'); body.push([`${fechaCorta(d.fecha)} — ${d.referencia}${d.detalle ? ' — ' + d.detalle : ''} (${d.generacion})`, '', '', '', '']);
-      d.lineas.forEach(l => { tipos.push('linea'); body.push([l.cuenta, l.concepto || '', textoFacturaPdf({ colFactura: l.factura, colUuid: l.uuid }), l.cargo ? fmt(l.cargo) : '', l.abono ? fmt(l.abono) : '']); });
+      d.lineas.forEach(l => { tipos.push('linea'); body.push([l.cuenta, l.concepto || '', textoFacturaPdf({ colFactura: l.factura, colUuid: l.uuid }, true), l.cargo ? fmt(l.cargo) : '', l.abono ? fmt(l.abono) : '']); });
       tipos.push('total'); body.push(['TOTAL del documento', '', '', fmt(d.cargo), fmt(d.abono)]);
       tCargo += d.cargo; tAbono += d.abono;
     });
@@ -13372,12 +13378,13 @@ async function renderDiariosPolizasVista() {
       startY, margin: { left: margin, right: margin },
       head: [['Cuenta', 'Concepto o descripción', 'Factura o Nota', 'Cargo', 'Abono']],
       styles: { fontSize: 8, cellPadding: { top: 3, bottom: 3, left: 4, right: 4 }, overflow: 'linebreak' }, headStyles: { fillColor: [10, 31, 61] },
-      columnStyles: { 0: { cellWidth: 104 }, 1: { cellWidth: 122 }, 2: { cellWidth: 170 }, 3: { cellWidth: 84 }, 4: { cellWidth: 84 } },
+      columnStyles: { 0: { cellWidth: 104 }, 1: { cellWidth: 564 - 104 - 84 - 84 - Math.max(pdfAnchoUuid(null, 7, true), 100) }, 2: { cellWidth: Math.max(pdfAnchoUuid(null, 7, true), 100) }, 3: { cellWidth: 84 }, 4: { cellWidth: 84 } },
       rowPageBreak: 'avoid',
       didParseCell: (data) => {
         if (data.section === 'head') { alinearCifrasPdf(data, [3, 4]); return; }
         if (data.section !== 'body') return;
         const t = tiposFila[data.row.index], col = data.column.index;
+        if (col === 2 && (t === 'linea' || t === undefined)) data.cell.styles.fontSize = 7;
         if (typeof t === 'string' && t.startsWith('espacio:')) { data.cell.styles.cellPadding = 0; data.cell.styles.fillColor = false; data.cell.styles.minCellHeight = Number(t.slice(8)); data.cell.text = []; return; }
         if (t === 'doc') {
           data.cell.styles.fillColor = [226, 233, 244]; data.cell.styles.fontStyle = 'bold'; data.cell.styles.textColor = [10, 31, 61];
@@ -25653,7 +25660,8 @@ function celdaFacturaHtml(f) {
   const uu = f.colUuid ? String(f.colUuid).split('\n').map(u => `<div class="uuid-sub" style="${UUID_SUB_STYLE}" title="UUID del CFDI">${escHtml(u)}</div>`).join('') : '';
   return num + uu;
 }
-const textoFacturaPdf = (f) => `${f.colFactura ?? ''}${f.colUuid ? (f.colFactura ? '\n' : '') + String(f.colUuid) : ''}`;
+const textoFacturaPdf = (f, enLineas) => `${f.colFactura ?? ''}${f.colUuid ? (f.colFactura ? '\n' : '') + (enLineas ? 'Folio fiscal:\n' : 'Folio fiscal: ') + String(f.colUuid) : ''}`;   // 06.67: el UUID lleva su rótulo y nunca se corta
+const pdfAnchoUuid = (doc, fs, enLineas) => { const d = doc || new window.jspdf.jsPDF({ unit: 'pt' }); d.setFont('helvetica', 'normal'); const a = d.getFontSize(); d.setFontSize(fs); const w = d.getTextWidth((enLineas ? '' : 'Folio fiscal: ') + '49A1B72F-5FAB-473B-A9B2-AE9C663E9E7A') * 1.04 + 9; d.setFontSize(a); return Math.ceil(w); };
 function conceptoMostrado(f) { // Movimientos del Balance: el número de póliza ya va en su propia columna «Tipo de documento»
   return f.colConcepto ?? f.descripcion ?? '';
 }
@@ -25801,7 +25809,7 @@ async function abrirModalMovimientosCuenta(nombre, subcuentaIds, businessId, nom
       filasDeEsta.forEach(f => {
         saldoCorrido += f.cargo - f.abono;
         totalCargo += f.cargo; totalAbono += f.abono;
-        body.push([fechaCorta(f.fecha), documentoAux(f), f.colProveedor ?? f.proveedor, conceptoMostrado(f), textoFacturaPdf(f), f.cargo?fmt(f.cargo):'', f.abono?fmt(f.abono):'', fmt(saldoCorrido)]);
+        body.push([fechaCorta(f.fecha), documentoAux(f), f.colProveedor ?? f.proveedor, conceptoMostrado(f), textoFacturaPdf(f, true), f.cargo?fmt(f.cargo):'', f.abono?fmt(f.abono):'', fmt(saldoCorrido)]);
       });
       totalCargoGeneral += totalCargo; totalAbonoGeneral += totalAbono;
       filasSubtotal.push(body.length);
@@ -25821,6 +25829,7 @@ async function abrirModalMovimientosCuenta(nombre, subcuentaIds, businessId, nom
       didParseCell: (data) => {
         alinearCifrasPdf(data, [5, 6, 7]); // encabezado y cifras a la derecha
         if (data.section !== 'body') return;
+        if (data.column.index === 4 && !filasEncabezado.includes(data.row.index) && !filasSubtotal.includes(data.row.index)) data.cell.styles.fontSize = 7;   // 06.67: cabe el Folio fiscal completo
         if (filasEncabezado.includes(data.row.index)) {
           data.cell.styles.fillColor = [238,242,248];
           data.cell.styles.fontStyle = 'bold';
@@ -28961,7 +28970,7 @@ function busquedaPintar(cargandoServidor) {
 // El respaldo anterior por negocio (Excel/JSON) cubre solo 14 de estas tablas; este las cubre todas.
 // ============================================================================================================
 // Versión de la app: se muestra al final de Configuración y va también en index.html como app.js?v=… para que los navegadores (sobre todo el iPhone) bajen la copia nueva en cada entrega.
-const APP_VERSION = '2026-11-06.66';
+const APP_VERSION = '2026-11-06.67';
 // ===== Direcciones propias por pantalla (2026-11-05.3) ============================================================
 // /negocio/pantalla[/subvista][?mes=AAAA-MM]. La dirección se CONSTRUYE del estado de la app y el estado se RESTAURA de la dirección:
 // por eso Regresar/Adelante, recargar y abrir un enlace funcionan sin tocar cada pantalla. Solo se activa en la raíz del sitio.
