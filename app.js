@@ -23174,6 +23174,18 @@ function fpDupAvisoProgramar() {
   }, 450);
 }
 ['fpProveedor', 'fpFactura', 'fpFecha', 'fpImporte', 'fpMoneda'].forEach(id => { const el = document.getElementById(id); if (el) { el.addEventListener('input', fpDupAvisoProgramar); el.addEventListener('change', fpDupAvisoProgramar); } });
+// 06.69 — Guarda en la nota `idNueva` que NO es duplicado de `idOtra` (solo esa pareja). Requiere SQL_06.69 (columna dup_no_es).
+async function provMarcarParNoDuplicado(businessId, idNueva, idOtra, detalle) {
+  const { data: fila, error: e1 } = await sb.from('fz_proveedores').select('id, dup_no_es').eq('id', idNueva).eq('business_id', businessId).maybeSingle();
+  if (e1) return { ok: false, msg: /dup_no_es/.test(e1.message || '') ? 'Falta correr SQL_06.69 en Supabase para poder guardar esta marca.' : 'Error: ' + e1.message };
+  if (!fila) return { ok: false, msg: 'No se encontró la nota. Vuelve a revisar.' };
+  const actual = Array.isArray(fila.dup_no_es) ? fila.dup_no_es : [];
+  const nueva = Array.from(new Set([...actual, idOtra]));
+  const { error } = await sb.from('fz_proveedores').update({ dup_no_es: nueva }).eq('id', idNueva).eq('business_id', businessId);
+  if (error) return { ok: false, msg: /dup_no_es/.test(error.message || '') ? 'Falta correr SQL_06.69 en Supabase para poder guardar esta marca.' : 'Error: ' + error.message };
+  registrarAuditoria(businessId, 'editar', 'Proveedores', `Revisó: no es duplicado (solo esta pareja) — ${String(detalle || '').slice(0, 160)}`);
+  return { ok: true };
+}
 // Lista «Por revisar»: notas guardadas con la marca de posible duplicado
 async function dupAbrirRevision(b) {
   const bg = document.createElement('div'); bg.className = 'dup-bg'; document.body.appendChild(bg);
@@ -23273,6 +23285,7 @@ document.getElementById('saveFacturaProveedor').addEventListener('click', async 
         return;
       }
       dupDecision = dec; dupParecida = similares[0].f;
+      if (dec === 'guardar') payload.dup_no_es = similares.map(c => c.f.id);   // 06.69: registrada a propósito → solo esas parejas dejan de avisar
       if (dec === 'revision') { payload.dup_revision = 'pendiente'; payload.dup_de = dupParecida.id; payload.dup_marcada_por = (STATE.user && STATE.user.email) || null; payload.dup_marcada_en = new Date().toISOString(); }
     }
   }
@@ -23283,9 +23296,10 @@ document.getElementById('saveFacturaProveedor').addEventListener('click', async 
     payload.folio = await siguienteFolio(b.id, 'factura_proveedor');
     let ins = await sb.from('fz_proveedores').insert(payload).select().single();
     if (ins.error && /dup_/.test(ins.error.message || '')) {   // falta correr SQL_06.29: se guarda igual, sin la marca
-      ['dup_revision', 'dup_de', 'dup_marcada_por', 'dup_marcada_en'].forEach(k => delete payload[k]);
+      ['dup_revision', 'dup_de', 'dup_marcada_por', 'dup_marcada_en', 'dup_no_es'].forEach(k => delete payload[k]);
       ins = await sb.from('fz_proveedores').insert(payload).select().single();
       if (!ins.error && dupDecision === 'revision') toast('Se guardó, pero NO quedó marcada para revisión: falta correr SQL_06.29 en Supabase.', 'error');
+      if (!ins.error && dupDecision === 'guardar') toast('Se guardó, pero esa pareja seguirá avisando en la Revisión: falta correr SQL_06.69 en Supabase.', 'error');
     }
     const { data, error } = ins;
     if (error) { toast('Error: ' + error.message, 'error'); return; }
@@ -28996,7 +29010,7 @@ function busquedaPintar(cargandoServidor) {
 // El respaldo anterior por negocio (Excel/JSON) cubre solo 14 de estas tablas; este las cubre todas.
 // ============================================================================================================
 // Versión de la app: se muestra al final de Configuración y va también en index.html como app.js?v=… para que los navegadores (sobre todo el iPhone) bajen la copia nueva en cada entrega.
-const APP_VERSION = '2026-11-06.68';
+const APP_VERSION = '2026-11-06.69';
 // ===== Direcciones propias por pantalla (2026-11-05.3) ============================================================
 // /negocio/pantalla[/subvista][?mes=AAAA-MM]. La dirección se CONSTRUYE del estado de la app y el estado se RESTAURA de la dirección:
 // por eso Regresar/Adelante, recargar y abrir un enlace funcionan sin tocar cada pantalla. Solo se activa en la raíz del sitio.
@@ -31709,6 +31723,12 @@ function revVentasCategorias(ctx) {
 const REV_CENTAVOS_UMBRAL = 0.05;
 // 06.29 — Posibles facturas/notas duplicadas en Proveedores: (1) las que se guardaron con la marca «por revisar»; (2) parejas ya capturadas que se parecen
 // (mismo proveedor y folio, o mismo proveedor e importe con ≤ 3 días). Solo avisa; no cambia nada. Las que se descartaron («No es duplicado») no vuelven a salir.
+// 06.69 — «No es duplicado» por PAREJA: cada nota guarda en dup_no_es los ids de las notas con las que el usuario decidió registrarla aunque se pareciera
+// («Guardar de todos modos» o el botón de la Revisión). Solo esa pareja deja de avisar: cualquier otra nota parecida que aparezca después sí avisa.
+function dupParDescartada(a, b) {
+  const lista = (x) => Array.isArray(x && x.dup_no_es) ? x.dup_no_es : [];
+  return lista(a).includes(b.id) || lista(b).includes(a.id);
+}
 function revDuplicadosProveedor(ctx) {
   const fac = (ctx.proveedores || []).filter(f => !f.origen_venta_id && f.tipo_documento !== 'nota_credito' && Number(f.importe) > 0);
   const items = []; const usados = new Set();
@@ -31718,7 +31738,7 @@ function revDuplicadosProveedor(ctx) {
     items.push({ fecha: f.fecha, monto: Number(f.importe), texto: `${fechaCorta(f.fecha)} · ${nom(f)} · ${f.factura || 's/f'} — mandada a revisión${o ? ' (parece la misma que la del ' + fechaCorta(o.fecha) + ' · ' + (o.factura || 's/f') + ')' : ''}` });
     usados.add(f.id); if (f.dup_de) usados.add(f.dup_de);
   });
-  const descartado = (a, b) => (a.dup_revision === 'descartada' && a.dup_de === b.id) || (b.dup_revision === 'descartada' && b.dup_de === a.id);
+  const descartado = (a, b) => (a.dup_revision === 'descartada' && a.dup_de === b.id) || (b.dup_revision === 'descartada' && b.dup_de === a.id) || dupParDescartada(a, b);
   const grupos = new Map();
   fac.forEach(f => { const k = (f.proveedor_id || dupNorm(f.proveedor)) + '|' + (f.moneda || 'MXN') + '|' + Math.round(Number(f.importe) * 100); (grupos.get(k) || grupos.set(k, []).get(k)).push(f); });
   const vistosPar = new Set();
@@ -31727,7 +31747,7 @@ function revDuplicadosProveedor(ctx) {
     const ev = dupEvaluarPar(a, b, DUP_DIAS_REVISION); if (!ev) continue;
     const par = [a.id, b.id].sort().join('|'); if (vistosPar.has(par)) continue; vistosPar.add(par);
     const [x, y] = a.fecha <= b.fecha ? [a, b] : [b, a];
-    items.push({ fecha: y.fecha, monto: Number(y.importe), texto: `${nom(y)} · ${fmt(y.importe)} — ${ev.motivo.toLowerCase()}: ${x.factura || 's/f'} del ${fechaCorta(x.fecha)} y ${y.factura || 's/f'} del ${fechaCorta(y.fecha)}` });
+    items.push({ fecha: y.fecha, monto: Number(y.importe), noEsDup: { idNueva: y.id, idOtra: x.id, notaNueva: (y.factura || 's/f') }, texto: `${nom(y)} · ${fmt(y.importe)} — ${ev.motivo.toLowerCase()}: ${x.factura || 's/f'} del ${fechaCorta(x.fecha)} y ${y.factura || 's/f'} del ${fechaCorta(y.fecha)}` });
   } });
   // mismo folio con proveedor escrito distinto pero ligado al mismo catálogo ya entra arriba (proveedor_id); aquí solo lo que comparte proveedor y folio
   const porFolio = new Map();
@@ -31736,11 +31756,11 @@ function revDuplicadosProveedor(ctx) {
     const a = g[i], b = g[j]; if (descartado(a, b)) continue; if ((a.moneda || 'MXN') !== (b.moneda || 'MXN')) continue;
     const par = [a.id, b.id].sort().join('|'); if (vistosPar.has(par) || (usados.has(a.id) && usados.has(b.id))) continue; vistosPar.add(par);
     const [x, y] = a.fecha <= b.fecha ? [a, b] : [b, a];
-    items.push({ fecha: y.fecha, monto: Number(y.importe), texto: `${nom(y)} · folio ${y.factura} repetido: ${fmt(x.importe)} del ${fechaCorta(x.fecha)} y ${fmt(y.importe)} del ${fechaCorta(y.fecha)}` });
+    items.push({ fecha: y.fecha, monto: Number(y.importe), noEsDup: { idNueva: y.id, idOtra: x.id, notaNueva: (y.factura || 's/f') }, texto: `${nom(y)} · folio ${y.factura} repetido: ${fmt(x.importe)} del ${fechaCorta(x.fecha)} y ${fmt(y.importe)} del ${fechaCorta(y.fecha)}` });
   } });
   items.sort((a, z) => a.fecha.localeCompare(z.fecha));
   return { id: 'proveedores_duplicados', titulo: 'Posibles facturas o notas duplicadas en Proveedores',
-    ayuda: 'Un mismo gasto provisionado dos veces cuenta doble en Estado de Resultados y en lo que se debe al proveedor. Aquí salen las notas que se mandaron a revisión y las parejas ya capturadas que se parecen (mismo proveedor y folio, o mismo proveedor e importe con pocos días de diferencia). Revisa cada una en Proveedores; si no es duplicado, abre «Por revisar» o elimina la sobrante.',
+    ayuda: 'Un mismo gasto provisionado dos veces cuenta doble en Estado de Resultados y en lo que se debe al proveedor. Aquí salen las notas que se mandaron a revisión y las parejas ya capturadas que se parecen (mismo proveedor y folio, o mismo proveedor e importe con pocos días de diferencia). Revisa cada una en Proveedores; si no es duplicado, pulsa «No es duplicado» en su renglón (solo esa pareja deja de avisar) o elimina la sobrante.',
     items };
 }
 function revCentavosRecibido(ctx) {
@@ -33119,7 +33139,7 @@ async function renderRevisionConsistencia() {
         const conObs = ordenadas.filter(r => prioridad(r) < 2), sinObs = ordenadas.filter(r => prioridad(r) === 2);
         const encabezado = (texto, n, color) => `<div class="rev-grupo" style="display:flex;align-items:center;gap:8px;margin:${texto === 'Con observaciones' ? '4px' : '18px'} 4px 8px;font-size:11px;font-weight:700;letter-spacing:1.2px;text-transform:uppercase;color:var(--muted);"><span style="width:8px;height:8px;border-radius:50%;background:${color};display:inline-block;"></span>${texto}<span style="font-weight:600;letter-spacing:0;color:var(--muted);">(${n})</span></div>`;
         const tarjeta = (r) => {
-          const filas = (r.items || []).slice(0, REV_MAX_ITEMS).map((x, idx) => `<tr><td style="white-space:normal;overflow-wrap:anywhere;line-height:1.4;">${revEsc(x.texto)}</td><td class="num" style="white-space:nowrap;vertical-align:top;">${x.monto === undefined ? '' : fmt(x.monto)}</td><td style="vertical-align:top;">${x.elegirFactura ? `<button class="btn btn-ghost btn-sm rev-elegir" data-rev="${revEsc(r.id)}" data-i="${idx}">Elegir factura…</button>` : ''}</td></tr>`).join('');
+          const filas = (r.items || []).slice(0, REV_MAX_ITEMS).map((x, idx) => `<tr><td style="white-space:normal;overflow-wrap:anywhere;line-height:1.4;">${revEsc(x.texto)}</td><td class="num" style="white-space:nowrap;vertical-align:top;">${x.monto === undefined ? '' : fmt(x.monto)}</td><td style="vertical-align:top;">${x.elegirFactura ? `<button class="btn btn-ghost btn-sm rev-elegir" data-rev="${revEsc(r.id)}" data-i="${idx}">Elegir factura…</button>` : ''}${x.noEsDup ? `<button class="btn btn-ghost btn-sm rev-nodup" data-rev="${revEsc(r.id)}" data-i="${idx}" title="Esta pareja ya no volverá a avisar. Si aparece otra nota parecida, sí avisará.">No es duplicado</button>` : ''}</td></tr>`).join('');
           const mas = (r.items || []).length > REV_MAX_ITEMS ? `<tr><td colspan="3" style="color:var(--muted);">… y ${r.items.length - REV_MAX_ITEMS} más</td></tr>` : '';
           return `
           <div class="card" data-rev-card="${revEsc(r.id)}" style="margin-bottom:12px;border-left:3px solid ${r.error ? 'var(--red)' : 'var(--gold, #c9a227)'};">
@@ -33145,6 +33165,17 @@ async function renderRevisionConsistencia() {
       const r = revs.find(x => x.id === btn.dataset.rev);
       const it = r && (r.items || []).slice(0, REV_MAX_ITEMS)[Number(btn.dataset.i)];
       if (it && it.elegirFactura) await abrirLigarPagoAFactura(b, it, pintar);
+    }));
+    cuerpo.querySelectorAll('.rev-nodup').forEach(btn => btn.addEventListener('click', async () => {
+      const r = revs.find(x => x.id === btn.dataset.rev);
+      const it = r && (r.items || []).slice(0, REV_MAX_ITEMS)[Number(btn.dataset.i)];
+      if (!it || !it.noEsDup) return;
+      if (!confirm('¿Confirmas que estas dos notas NO son duplicado?\n\nSolo esta pareja dejará de avisar. Si más adelante aparece otra nota parecida, el sistema sí avisará.')) return;
+      btn.disabled = true;
+      const res = await provMarcarParNoDuplicado(b.id, it.noEsDup.idNueva, it.noEsDup.idOtra, it.texto);
+      if (!res.ok) { btn.disabled = false; toast(res.msg, 'error'); return; }
+      toast('Listo: esa pareja ya no avisará.');
+      await pintar();
     }));
     cuerpo.querySelectorAll('.rev-accion').forEach(btn => btn.addEventListener('click', async () => {
       const r = revs.find(x => x.id === btn.dataset.rev);
