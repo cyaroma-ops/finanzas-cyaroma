@@ -29201,7 +29201,7 @@ function busquedaPintar(cargandoServidor) {
 // El respaldo anterior por negocio (Excel/JSON) cubre solo 14 de estas tablas; este las cubre todas.
 // ============================================================================================================
 // Versión de la app: se muestra al final de Configuración y va también en index.html como app.js?v=… para que los navegadores (sobre todo el iPhone) bajen la copia nueva en cada entrega.
-const APP_VERSION = '2026-11-06.72';
+const APP_VERSION = '2026-11-06.73';
 // ===== Direcciones propias por pantalla (2026-11-05.3) ============================================================
 // /negocio/pantalla[/subvista][?mes=AAAA-MM]. La dirección se CONSTRUYE del estado de la app y el estado se RESTAURA de la dirección:
 // por eso Regresar/Adelante, recargar y abrir un enlace funcionan sin tocar cada pantalla. Solo se activa en la raíz del sitio.
@@ -29431,18 +29431,41 @@ async function respaldoLeerTabla(tabla, orden) { // todas las filas (de 1000 en 
   const { count, error: eC } = await sb.from(tabla).select('*', { count: 'exact', head: true });
   return { filas: data || [], error: null, esperado: eC ? null : count };
 }
-async function respaldoListarArchivos(bucket, prefijo = '') { // recorre carpetas; en Supabase una carpeta viene con id = null
-  const out = []; let offset = 0;
-  for (;;) {
-    const { data, error } = await sb.storage.from(bucket).list(prefijo, { limit: 100, offset, sortBy: { column: 'name', order: 'asc' } }); if (error) throw error;
-    const pag = data || []; for (const e of pag) { const ruta = prefijo ? `${prefijo}/${e.name}` : e.name; if (e.id === null || e.id === undefined) out.push(...await respaldoListarArchivos(bucket, ruta)); else out.push({ ruta, bytes: Number(e.metadata && e.metadata.size) || 0 }); }
-    if (pag.length < 100) break; offset += 100;
-  }
+// 06.73 — Listado de archivos robusto: páginas de 100, REINTENTOS con espera y, si una carpeta no se deja listar tras los reintentos, se anota en `fallos` y se sigue con las demás
+// (antes un solo tiempo agotado tiraba todo el almacén). Con `fallos` = null conserva el comportamiento anterior (lanza el error).
+const respaldoEspera = (ms) => new Promise(r => setTimeout(r, ms));
+async function respaldoReintentar(fn, intentos = 4) {
+  let ultimo; for (let k = 0; k < intentos; k++) { try { return await fn(); } catch (e) { ultimo = e; if (k < intentos - 1) await respaldoEspera(500 * Math.pow(3, k)); } }
+  throw ultimo;
+}
+async function respaldoListarArchivos(bucket, prefijo = '', fallos = null) { // recorre carpetas; en Supabase una carpeta viene con id = null
+  const out = [], carpetas = []; let offset = 0;
+  try {
+    for (;;) {
+      const pag = await respaldoReintentar(async () => { const { data, error } = await sb.storage.from(bucket).list(prefijo, { limit: 100, offset, sortBy: { column: 'name', order: 'asc' } }); if (error) throw error; return data || []; });
+      for (const e of pag) { const ruta = prefijo ? `${prefijo}/${e.name}` : e.name; if (e.id === null || e.id === undefined) carpetas.push(ruta); else out.push({ ruta, bytes: Number(e.metadata && e.metadata.size) || 0 }); }
+      if (pag.length < 100) break; offset += 100;
+    }
+  } catch (e) { if (!fallos) throw e; fallos.push(`${bucket}/${prefijo || '(raíz)'}: ${(e && e.message) || e}`); }
+  let k = 0; // subcarpetas: 4 a la vez
+  await Promise.all(Array.from({ length: Math.min(4, carpetas.length) }, async () => { while (k < carpetas.length) { const c = carpetas[k++]; out.push(...await respaldoListarArchivos(bucket, c, fallos)); } }));
   return out;
 }
+// Recorre el almacén POR NEGOCIO (una carpeta por business_id, más cualquier otra carpeta suelta de la raíz) para no listar todo de una vez.
+async function respaldoListarBucket(bucket, idsNegocio) {
+  const fallos = [], lista = [], vistos = new Set();
+  let raiz = []; try { raiz = await respaldoReintentar(async () => { const { data, error } = await sb.storage.from(bucket).list('', { limit: 1000, offset: 0 }); if (error) throw error; return data || []; }); } catch (e) { fallos.push(`${bucket}/(raíz): ${(e && e.message) || e}`); }
+  const tope = new Set([...(idsNegocio || []), ...raiz.filter(e => e.id === null || e.id === undefined).map(e => e.name)]);
+  raiz.filter(e => e.id !== null && e.id !== undefined).forEach(e => { lista.push({ ruta: e.name, bytes: Number(e.metadata && e.metadata.size) || 0 }); vistos.add(e.name); });
+  for (const carpeta of tope) { for (const f of await respaldoListarArchivos(bucket, carpeta, fallos)) { if (!vistos.has(f.ruta)) { vistos.add(f.ruta); lista.push(f); } } }
+  return { lista, fallos };
+}
+const respaldoNegocioDeRuta = (ruta) => String(ruta || '').split('/')[0] || '(sin carpeta)';
+const respaldoPadreDeRuta = (ruta) => { const p = String(ruta || '').split('/'); return p.length >= 4 ? { tabla: p[1], registro_id: p[2] } : { tabla: '', registro_id: '' }; };
 async function respaldoConstruir({ incluirArchivos, alProgreso, control }) {
   const zip = new JSZip(), man = { tipo: 'Respaldo completo de Finanzas', fecha: new Date().toISOString(), usuario: (STATE.user && STATE.user.email) || '', tablas: {}, errores: [], avisos: [], archivos: { incluidos: 0, bytes: 0, omitidos: [] }, totalFilas: 0 };
   const avisar = (t) => { if (alProgreso) alProgreso(t); }, cancelado = () => { if (control && control.cancelado) throw new Error('cancelado'); };
+  const datos = {}; // filas que se necesitan para comparar los archivos contra sus registros
   for (let i = 0; i < RESPALDO_TABLAS.length; i++) {
     cancelado(); const [tabla, orden] = RESPALDO_TABLAS[i]; avisar({ fase: 'tablas', i: i + 1, n: RESPALDO_TABLAS.length, nombre: tabla });
     const r = await respaldoLeerTabla(tabla, orden);
@@ -29450,22 +29473,37 @@ async function respaldoConstruir({ incluirArchivos, alProgreso, control }) {
     const ok = r.esperado === null || r.esperado === r.filas.length; man.tablas[tabla] = { filas: r.filas.length, esperado: r.esperado, ok }; man.totalFilas += r.filas.length;
     if (!ok) man.errores.push(`${tabla}: se esperaban ${r.esperado} filas y se leyeron ${r.filas.length}`);
     zip.file(`datos/${tabla}.json`, JSON.stringify(r.filas));
+    if (['businesses', 'fz_adjuntos', 'fz_cfdi', 'fz_proveedores', 'fz_bancos_mov', 'fz_efectivo_mov', 'fz_polizas'].includes(tabla)) datos[tabla] = r.filas;
   }
   if (incluirArchivos) {
+    man.archivos.porBucket = {}; const sinRegistroCsv = [['bucket', 'ruta', 'bytes', 'tabla_origen', 'registro_id', 'el_registro_padre_existe', 'negocio']];
+    const nombreNeg = {}; (datos.businesses || []).forEach(b => { nombreNeg[b.id] = b.name || b.nombre || ''; });
+    const idsPadre = { fz_proveedores: new Set((datos.fz_proveedores || []).map(x => x.id)), fz_bancos_mov: new Set((datos.fz_bancos_mov || []).map(x => x.id)), fz_efectivo_mov: new Set((datos.fz_efectivo_mov || []).map(x => x.id)), fz_polizas: new Set((datos.fz_polizas || []).map(x => x.id)) };
+    const esperadasDe = { adjuntos: (datos.fz_adjuntos || []).map(x => x.archivo_path).filter(Boolean), cfdi: (datos.fz_cfdi || []).map(x => x.xml_path).filter(Boolean) };
     for (const bucket of RESPALDO_BUCKETS) {
-      cancelado(); avisar({ fase: 'listando', nombre: bucket }); let lista = [];
-      try { lista = await respaldoListarArchivos(bucket); } catch (e) { man.avisos.push(`${bucket}: no se pudo listar (${(e && e.message) || e})`); continue; }
+      cancelado(); avisar({ fase: 'listando', nombre: bucket });
+      const { lista, fallos } = await respaldoListarBucket(bucket, Object.keys(nombreNeg));
+      const enTabla = new Set(esperadasDe[bucket] || []), enStorage = new Set(lista.map(x => x.ruta));
+      const sinRegistro = lista.filter(x => !enTabla.has(x.ruta)), sinArchivo = [...enTabla].filter(r => !enStorage.has(r));
+      const porNeg = {}; const neg = (id) => (porNeg[id] = porNeg[id] || { nombre: nombreNeg[id] || '', enStorage: 0, esperadosEnTabla: 0, incluidos: 0, omitidos: 0 });
+      lista.forEach(x => { neg(respaldoNegocioDeRuta(x.ruta)).enStorage++; }); [...enTabla].forEach(r => { neg(respaldoNegocioDeRuta(r)).esperadosEnTabla++; });
+      man.archivos.porBucket[bucket] = { enStorage: lista.length, esperadosEnTabla: enTabla.size, listadoCompleto: fallos.length === 0, carpetasConFallo: fallos, sinRegistro: sinRegistro.map(x => ({ ruta: x.ruta, ...respaldoPadreDeRuta(x.ruta) })), sinArchivo, porNegocio: porNeg };
+      if (fallos.length) man.avisos.push(`${bucket}: el listado quedó INCOMPLETO en ${fallos.length} carpeta(s) tras reintentar (${fallos.slice(0, 2).join(' | ')}). El respaldo de ese almacén puede no estar completo.`);
+      if (sinArchivo.length) man.errores.push(`${bucket}: ${sinArchivo.length} registro(s) apuntan a un archivo que NO está en Storage (ver manifiesto.json).`);
+      if (sinRegistro.length) man.avisos.push(`${bucket}: ${sinRegistro.length} archivo(s) en Storage sin registro en ${bucket === 'adjuntos' ? 'fz_adjuntos' : 'fz_cfdi'} (se incluyeron en el respaldo; lista en archivos_sin_registro.csv).`);
+      sinRegistro.forEach(x => { const p = respaldoPadreDeRuta(x.ruta); sinRegistroCsv.push([bucket, x.ruta, x.bytes, p.tabla, p.registro_id, idsPadre[p.tabla] ? (idsPadre[p.tabla].has(p.registro_id) ? 'sí' : 'no') : '(no aplica)', nombreNeg[respaldoNegocioDeRuta(x.ruta)] || respaldoNegocioDeRuta(x.ruta)]); });
       for (let i = 0; i < lista.length; i++) {
-        cancelado(); const a = lista[i]; avisar({ fase: 'archivos', bucket, i: i + 1, n: lista.length, nombre: a.ruta });
-        if (man.archivos.bytes + a.bytes > RESPALDO_MAX_ARCHIVOS_BYTES) { man.archivos.omitidos.push(`${bucket}/${a.ruta} (se alcanzó el tope de ${Math.round(RESPALDO_MAX_ARCHIVOS_BYTES / 1048576)} MB)`); continue; }
-        try { const { data, error } = await sb.storage.from(bucket).download(a.ruta); if (error || !data) throw error || new Error('vacío'); zip.file(`archivos/${bucket}/${a.ruta}`, data); man.archivos.incluidos++; man.archivos.bytes += a.bytes; }
-        catch (e) { man.archivos.omitidos.push(`${bucket}/${a.ruta} (${(e && e.message) || 'no se pudo descargar'})`); }
+        cancelado(); const a = lista[i], n = neg(respaldoNegocioDeRuta(a.ruta)); avisar({ fase: 'archivos', bucket, i: i + 1, n: lista.length, nombre: a.ruta });
+        if (man.archivos.bytes + a.bytes > RESPALDO_MAX_ARCHIVOS_BYTES) { man.archivos.omitidos.push(`${bucket}/${a.ruta} (se alcanzó el tope de ${Math.round(RESPALDO_MAX_ARCHIVOS_BYTES / 1048576)} MB)`); n.omitidos++; continue; }
+        try { const data = await respaldoReintentar(async () => { const { data, error } = await sb.storage.from(bucket).download(a.ruta); if (error || !data) throw error || new Error('vacío'); return data; }, 3); zip.file(`archivos/${bucket}/${a.ruta}`, data); man.archivos.incluidos++; man.archivos.bytes += a.bytes; n.incluidos++; }
+        catch (e) { man.archivos.omitidos.push(`${bucket}/${a.ruta} (${(e && e.message) || 'no se pudo descargar'})`); n.omitidos++; }
       }
     }
+    if (sinRegistroCsv.length > 1) zip.file('archivos_sin_registro.csv', '\ufeff' + sinRegistroCsv.map(f => f.map(v => '"' + String(v).replace(/"/g, '""') + '"').join(',')).join('\r\n'));
     if (man.archivos.omitidos.length) man.avisos.push(`${man.archivos.omitidos.length} archivo(s) no se incluyeron: revisa manifiesto.json`);
   }
   zip.file('manifiesto.json', JSON.stringify(man, null, 2));
-  zip.file('LEEME.txt', ['RESPALDO COMPLETO DE FINANZAS', `Generado: ${man.fecha}`, `Por: ${man.usuario}`, '', 'QUÉ CONTIENE', `- datos/*.json: una tabla por archivo (${RESPALDO_TABLAS.length} tablas, ${man.totalFilas} filas en total; incluye «businesses»: tus negocios y sus identificadores, de los que dependen las demás), con TODAS las filas que ese usuario podía leer (todos los negocios).`, incluirArchivos ? `- archivos/: ${man.archivos.incluidos} archivos de los almacenes ${RESPALDO_BUCKETS.join(' y ')}.` : '- No se incluyeron los archivos adjuntos ni los XML de CFDI.', '- manifiesto.json: filas por tabla, comprobación contra el conteo real y avisos.', '', 'QUÉ NO CONTIENE', '- Usuarios, contraseñas ni verificación en dos pasos de Supabase Auth (la lista de correos autorizados sí va en datos/fz_usuarios_autorizados.json).', '- Tablas de otras aplicaciones que compartan el mismo proyecto de Supabase.', '- El esquema ni las políticas de seguridad (están en schema.sql).', '', 'CUIDADOS', '- Contiene información financiera sensible: guárdalo en un lugar privado y cifrado; no lo envíes por correo.', '- Descargas periódicas: este archivo es una foto de ese momento.', '- PARA RESTAURAR: abre la página restaurar.html de tu sitio de Finanzas (no necesita iniciar sesión), elige este ZIP y sigue sus pasos. Probada con datos de prueba en una base real; conviene volver a probarla antes de necesitarla.'].join('\n'));
+  zip.file('LEEME.txt', ['RESPALDO COMPLETO DE FINANZAS', `Generado: ${man.fecha}`, `Por: ${man.usuario}`, '', 'QUÉ CONTIENE', `- datos/*.json: una tabla por archivo (${RESPALDO_TABLAS.length} tablas, ${man.totalFilas} filas en total; incluye «businesses»: tus negocios y sus identificadores, de los que dependen las demás), con TODAS las filas que ese usuario podía leer (todos los negocios).`, incluirArchivos ? `- archivos/: ${man.archivos.incluidos} archivos de los almacenes ${RESPALDO_BUCKETS.join(' y ')}.` : '- No se incluyeron los archivos adjuntos ni los XML de CFDI.', '- manifiesto.json: filas por tabla, comprobación contra el conteo real, archivos esperados vs incluidos por negocio y avisos.', (incluirArchivos ? '- archivos_sin_registro.csv (si existe): archivos que están en Storage pero sin registro en fz_adjuntos/fz_cfdi.' : ''), '', 'QUÉ NO CONTIENE', '- Usuarios, contraseñas ni verificación en dos pasos de Supabase Auth (la lista de correos autorizados sí va en datos/fz_usuarios_autorizados.json).', '- Tablas de otras aplicaciones que compartan el mismo proyecto de Supabase.', '- El esquema ni las políticas de seguridad (están en schema.sql).', '', 'CUIDADOS', '- Contiene información financiera sensible: guárdalo en un lugar privado y cifrado; no lo envíes por correo.', '- Descargas periódicas: este archivo es una foto de ese momento.', '- PARA RESTAURAR: abre la página restaurar.html de tu sitio de Finanzas (no necesita iniciar sesión), elige este ZIP y sigue sus pasos. Probada con datos de prueba en una base real; conviene volver a probarla antes de necesitarla.'].join('\n'));
   return { zip, manifiesto: man };
 }
 function abrirRespaldoCompleto() {
@@ -29489,7 +29527,7 @@ function abrirRespaldoCompleto() {
       descargarArchivo(blob, `Respaldo Finanzas COMPLETO - ${todayStr()}.zip`);
       const avisos = manifiesto.errores.length + manifiesto.avisos.length; try { localStorage.setItem('finanzas_ultimo_respaldo', JSON.stringify({ fecha: manifiesto.fecha, filas: manifiesto.totalFilas, archivos: manifiesto.archivos.incluidos, avisos })); } catch (_) { /* sin almacenamiento */ }
       const b = biz(); if (b) registrarAuditoria(b.id, 'exportar', 'Configuración', `Descargó el respaldo completo (${manifiesto.totalFilas} filas, ${manifiesto.archivos.incluidos} archivos, ${avisos} aviso(s))`);
-      $('rcBarra').style.width = '100%'; $('rcEstado').innerHTML = `<strong style="color:var(--green);">✓ Listo.</strong> ${manifiesto.totalFilas.toLocaleString('es-MX')} filas de ${Object.keys(manifiesto.tablas).length} tablas${manifiesto.archivos.incluidos ? ` y ${manifiesto.archivos.incluidos} archivos` : ''}.${avisos ? `<div style="color:#9a6a00;margin-top:6px;">⚠ ${avisos} aviso(s):<br>${[...manifiesto.errores, ...manifiesto.avisos].slice(0, 8).map(revEsc).join('<br>')}<br>El detalle completo está en manifiesto.json dentro del ZIP.</div>` : ' Todas las tablas coinciden con su conteo real.'}`;
+      $('rcBarra').style.width = '100%'; $('rcEstado').innerHTML = `<strong style="color:var(--green);">✓ Listo.</strong> ${manifiesto.totalFilas.toLocaleString('es-MX')} filas de ${Object.keys(manifiesto.tablas).length} tablas${manifiesto.archivos.incluidos ? ` y ${manifiesto.archivos.incluidos} de ${Object.values(manifiesto.archivos.porBucket || {}).reduce((s, x) => s + x.enStorage, 0) || manifiesto.archivos.incluidos} archivos que hay en Storage` : ''}.${avisos ? `<div style="color:#9a6a00;margin-top:6px;">⚠ ${avisos} aviso(s):<br>${[...manifiesto.errores, ...manifiesto.avisos].slice(0, 8).map(revEsc).join('<br>')}<br>El detalle completo está en manifiesto.json dentro del ZIP.</div>` : ' Todas las tablas coinciden con su conteo real.'}`;
       $('rcCerrar').textContent = 'Cerrar'; const c = document.getElementById('cfgRespaldo'); if (c) { const p = c.querySelector('p'); if (p) p.innerHTML = respaldoEstadoHtml(); }
     } catch (e) { if (control.cancelado || (e && e.message === 'cancelado')) return; $('rcEstado').innerHTML = `<span style="color:var(--red);">No se pudo completar: ${revEsc((e && e.message) || e)}</span>`; $('rcIniciar').disabled = false; $('rcArchivos').disabled = false; corriendo = false; }
   });
