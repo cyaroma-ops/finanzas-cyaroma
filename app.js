@@ -427,6 +427,80 @@ const ADJUNTOS_MAX_MB = 5;
 const ADJUNTOS_EXT_PERMITIDAS = ['pdf', 'jpg', 'jpeg', 'png'];
 const TABLA_MODULO_LABEL = { fz_proveedores: 'Proveedores', fz_bancos_mov: 'Bancos', fz_efectivo_mov: 'Efectivo', fz_polizas: 'Pólizas' };
 
+// ===== 06.79 — Al eliminar un registro con archivos adjuntos, se pregunta qué hacer con ellos =====
+// Antes los archivos se quedaban en Storage sin registro (el respaldo los avisaba como «sin registro»).
+// Ahora: Conservarlos (como siempre; opción por defecto) · Eliminarlos también · Pasarlos a otra factura (solo facturas de proveedor
+// con el mismo importe) · Cancelar. No cambia ningún cálculo; los archivos solo se tocan DESPUÉS de que el registro se eliminó bien.
+async function preguntarAdjuntosAlEliminar(tabla, registroIds, businessId, opts) {
+  opts = opts || {};
+  const ids = (Array.isArray(registroIds) ? registroIds : [registroIds]).filter(Boolean);
+  let adj = [];
+  try {
+    const { data, error } = await sb.from('fz_adjuntos').select('id, archivo_path, archivo_nombre, registro_id').eq('tabla', tabla).in('registro_id', ids);
+    if (error) throw error;
+    adj = data || [];
+  } catch (e) { return { accion: 'conservar', adj: [], tabla, businessId }; } // si no se pueden leer, no se pregunta y todo sigue como antes
+  if (!adj.length) return { accion: 'conservar', adj: [], tabla, businessId };
+  let candidatos = [];
+  if (tabla === 'fz_proveedores' && ids.length === 1 && opts.importe != null) {
+    try {
+      const { data } = await sb.from('fz_proveedores').select('id, proveedor, factura, fecha, importe').eq('business_id', businessId).neq('id', ids[0]).gte('importe', Number(opts.importe) - 0.005).lte('importe', Number(opts.importe) + 0.005).order('fecha', { ascending: false }).limit(25);
+      candidatos = data || [];
+    } catch (e) { candidatos = []; }
+  }
+  return new Promise((resolve) => {
+    const bg = document.createElement('div');
+    bg.className = 'modal-bg show';
+    bg.style.zIndex = '400';
+    const n = adj.length;
+    bg.innerHTML = `<div class="modal" style="width:min(460px,92vw);">
+      <h3>Archivos adjuntos</h3>
+      <p style="font-size:13px;margin:10px 0;">Este registro tiene <strong>${n}</strong> archivo${n === 1 ? '' : 's'} adjunto${n === 1 ? '' : 's'}:</p>
+      <ul style="font-size:12.5px;margin:0 0 12px 18px;padding:0;color:var(--muted);">${adj.slice(0, 5).map(a => `<li>${escHtml(a.archivo_nombre || a.archivo_path)}</li>`).join('')}${n > 5 ? `<li>… y ${n - 5} más</li>` : ''}</ul>
+      <p style="font-size:13px;margin:0 0 8px;">¿Qué hacemos con ${n === 1 ? 'él' : 'ellos'}?</p>
+      <label style="display:flex;gap:8px;align-items:flex-start;font-size:13px;margin-bottom:8px;cursor:pointer;"><input type="radio" name="adjElimAccion" value="conservar" checked style="margin-top:3px;"><span><strong>Conservarlos</strong><br><span style="color:var(--muted);font-size:12px;">Quedan guardados, pero sin registro (no se verán en la app).</span></span></label>
+      <label style="display:flex;gap:8px;align-items:flex-start;font-size:13px;margin-bottom:8px;cursor:pointer;"><input type="radio" name="adjElimAccion" value="eliminar" style="margin-top:3px;"><span><strong>Eliminarlos también</strong><br><span style="color:var(--muted);font-size:12px;">Se borran de forma definitiva. Después no se pueden recuperar desde la app.</span></span></label>
+      ${candidatos.length ? `<label style="display:flex;gap:8px;align-items:flex-start;font-size:13px;margin-bottom:8px;cursor:pointer;"><input type="radio" name="adjElimAccion" value="pasar" style="margin-top:3px;"><span style="flex:1;"><strong>Pasarlos a otra factura</strong> <span style="color:var(--muted);font-size:12px;">(mismo importe)</span><br><select id="adjElimDestino" style="width:100%;margin-top:6px;font-size:12.5px;">${candidatos.map(c => `<option value="${escAttr(c.id)}">${escHtml((c.proveedor || '(sin proveedor)') + ' · ' + (c.factura || 's/f') + ' · ' + (c.fecha || ''))}</option>`).join('')}</select></span></label>` : ''}
+      <div class="modal-actions">
+        <button class="btn btn-ghost" id="adjElimCancelar">Cancelar</button>
+        <button class="btn btn-gold" id="adjElimContinuar">Continuar</button>
+      </div>
+    </div>`;
+    document.body.appendChild(bg);
+    const cerrar = (accion) => {
+      const destinoId = (bg.querySelector('#adjElimDestino') || {}).value || null;
+      bg.remove();
+      resolve({ accion, adj, tabla, businessId, destinoId });
+    };
+    bg.querySelector('#adjElimCancelar').addEventListener('click', () => cerrar('cancelar'));
+    bg.querySelector('#adjElimContinuar').addEventListener('click', () => {
+      const sel = bg.querySelector('input[name="adjElimAccion"]:checked');
+      cerrar(sel ? sel.value : 'conservar');
+    });
+  });
+}
+// «Pasarlos»: ANTES de eliminar el registro, los adjuntos cambian de dueño. Devuelve false si no se pudo (entonces no se elimina nada).
+async function adjuntosPasarAntes(d) {
+  if (!d || d.accion !== 'pasar' || !d.adj.length) return true;
+  if (!d.destinoId) { toast('Elige la factura a la que se pasarán los archivos.', 'error'); return false; }
+  const { error } = await sb.from('fz_adjuntos').update({ registro_id: d.destinoId }).in('id', d.adj.map(a => a.id));
+  if (error) { toast('No se pudieron pasar los archivos adjuntos (no se eliminó nada): ' + error.message, 'error'); return false; }
+  registrarAuditoria(d.businessId, 'editar', TABLA_MODULO_LABEL[d.tabla] || d.tabla, `Pasó ${d.adj.length} archivo(s) adjunto(s) a otra factura antes de eliminar un duplicado`);
+  return true;
+}
+// «Eliminarlos»: DESPUÉS de que el registro se eliminó bien. Si el borrado de archivos falla, se avisa (el registro ya quedó eliminado).
+async function adjuntosEliminarDespues(d) {
+  if (!d || d.accion !== 'eliminar' || !d.adj.length) return;
+  try {
+    const { error } = await sb.storage.from(ADJUNTOS_BUCKET).remove(d.adj.map(a => a.archivo_path));
+    if (error) throw error;
+    await sb.from('fz_adjuntos').delete().in('id', d.adj.map(a => a.id));
+    registrarAuditoria(d.businessId, 'eliminar', TABLA_MODULO_LABEL[d.tabla] || d.tabla, `Eliminó ${d.adj.length} archivo(s) adjunto(s) junto con su registro`);
+  } catch (e) {
+    toast('El registro se eliminó, pero no se pudieron borrar sus archivos adjuntos: ' + ((e && e.message) || e) + '. Quedaron guardados sin registro.', 'error');
+  }
+}
+
 async function subirAdjunto(tabla, registroId, businessId, file) {
   const ext = (file.name.split('.').pop() || '').toLowerCase();
   if (!ADJUNTOS_EXT_PERMITIDAS.includes(ext)) { toast('Solo se permiten archivos PDF, JPG o PNG.', 'error'); return null; }
@@ -17258,13 +17332,19 @@ async function confirmarYEliminarMovimiento(table, row, onDone) {
       const totalGrupo = miembros.reduce((s, m) => s + (Number(m.cargos) || 0), 0);
       if (!confirm(`Este gasto trae ${miembros.length} conceptos (total ${fmt(totalGrupo)}). Al eliminarlo se borran TODOS sus conceptos. ¿Continuar?`)) return;
       for (const m of miembros) { if (await bloqueadoPorCierre(row.business_id, m.fecha)) return; }
+      const dAdjG = await preguntarAdjuntosAlEliminar(table, miembros.map(m => m.id), row.business_id); // 06.79
+      if (dAdjG.accion === 'cancelar') return;
       const { error: eG } = await sb.from(table).delete().in('id', miembros.map(m => m.id));
       if (eG) { toast('No se pudo eliminar el gasto: ' + eG.message, 'error'); return; }
+      await adjuntosEliminarDespues(dAdjG); // 06.79
       registrarAuditoria(row.business_id, 'eliminar', table === 'fz_bancos_mov' ? 'Bancos' : 'Efectivo', `Gasto de ${miembros.length} conceptos ${row.fecha} · ${row.descripcion||row.proveedor||''} · ${fmt(totalGrupo)}`);
       onDone();
       return;
     }
   }
+  // 06.79 — si el movimiento tiene archivos adjuntos, se pregunta qué hacer con ellos (antes de revertir o borrar nada)
+  const dAdjM = await preguntarAdjuntosAlEliminar(table, row.id, row.business_id);
+  if (dAdjM.accion === 'cancelar') return;
   // Traspasos: UNA operación = DOS patas (cargo y abono) ligadas por traspaso_id. Se borra SIEMPRE la operación completa.
   let parejaTraspaso = null;
   if ((row.tipo_salida === 'traspaso' || row.tipo_entrada === 'traspaso') && row.traspaso_id) {
@@ -17352,6 +17432,7 @@ async function confirmarYEliminarMovimiento(table, row, onDone) {
       await sb.from(parejaTraspaso.tabla).delete().eq('id', parejaTraspaso.fila.id);
     }
   }
+  await adjuntosEliminarDespues(dAdjM); // 06.79
   const modulo = table === 'fz_bancos_mov' ? 'Bancos' : 'Efectivo';
   const monto = Number(row.cargos) > 0 ? Number(row.cargos) : Number(row.depositos) || 0;
   registrarAuditoria(row.business_id, 'eliminar', modulo, `Movimiento ${row.fecha} · ${row.descripcion||row.proveedor||''} · ${fmt(monto)}${row.operacion_folio ? ' · operación ' + row.operacion_folio : ''}${idsAfectados.length?' (revirtió '+idsAfectados.length+' factura(s) de proveedor)':''}${idsAfectadosCliente.length?' (revirtió '+idsAfectadosCliente.length+' factura(s) de cliente)':''}${creditoLigado?' (eliminó crédito a favor por '+fmt(-creditoLigado.importe)+' generado por este mismo movimiento)':''}${parejaTraspaso?' (eliminó también el otro movimiento del traspaso)':''}`);
@@ -22360,6 +22441,10 @@ async function eliminarFacturaProveedorConCascada(facturaId, businessId) {
     }
   }
   if (!confirm('¿Eliminar esta factura? Esta acción no se puede deshacer.')) return { ok: false, cancelado: true };
+  // 06.79 — si tiene archivos adjuntos, se pregunta qué hacer con ellos (antes de tocar nada)
+  const dAdj = await preguntarAdjuntosAlEliminar('fz_proveedores', facturaId, businessId, { importe: info.importe });
+  if (dAdj.accion === 'cancelar') return { ok: false, cancelado: true };
+  if (!(await adjuntosPasarAntes(dAdj))) return { ok: false };
 
   if (info.activo_fijo_id) {
     if (purgarActivo) await eliminarActivoFijoCompleto(info.activo_fijo_id, businessId);
@@ -22374,6 +22459,7 @@ async function eliminarFacturaProveedorConCascada(facturaId, businessId) {
   const { error } = await sb.from('fz_proveedores').delete().eq('id', facturaId);
   if (error) { toast('No se pudo eliminar: ' + error.message, 'error'); return { ok: false }; }
   registrarAuditoria(businessId, 'eliminar', 'Proveedores', `${info.proveedor||'(sin proveedor)'} · factura ${info.factura||'s/f'} · ${fmt(info.importe||0)}`);
+  await adjuntosEliminarDespues(dAdj); // 06.79
   return { ok: true };
 }
 
@@ -29580,7 +29666,7 @@ function busquedaPintar(cargandoServidor) {
 // El respaldo anterior por negocio (Excel/JSON) cubre solo 14 de estas tablas; este las cubre todas.
 // ============================================================================================================
 // Versión de la app: se muestra al final de Configuración y va también en index.html como app.js?v=… para que los navegadores (sobre todo el iPhone) bajen la copia nueva en cada entrega.
-const APP_VERSION = '2026-11-06.78';
+const APP_VERSION = '2026-11-06.79';
 // ===== Direcciones propias por pantalla (2026-11-05.3) ============================================================
 // /negocio/pantalla[/subvista][?mes=AAAA-MM]. La dirección se CONSTRUYE del estado de la app y el estado se RESTAURA de la dirección:
 // por eso Regresar/Adelante, recargar y abrir un enlace funcionan sin tocar cada pantalla. Solo se activa en la raíz del sitio.
@@ -32150,6 +32236,8 @@ function wireBorradorPolizaHandlers(wrap) {
     const businessId = STATE_polizaBorrador.businessId;
     const p = STATE_polizaBorrador.poliza;
     if (await bloqueadoPorCierre(businessId, p.fecha)) return;
+    const dAdjP = await preguntarAdjuntosAlEliminar('fz_polizas', p.id, businessId); // 06.79
+    if (dAdjP.accion === 'cancelar') return;
     const facturasVinculadas = STATE_polizaBorrador.lineas.filter(l => l.cuenta_tipo === 'proveedor' && l.proveedor_factura_id).map(l => l.proveedor_factura_id);
     const facturasClienteVinculadas = STATE_polizaBorrador.lineas.filter(l => l.cuenta_tipo === 'cliente' && l.cliente_factura_id).map(l => l.cliente_factura_id);
 
@@ -32167,7 +32255,8 @@ function wireBorradorPolizaHandlers(wrap) {
       }
     }
 
-    await sb.from('fz_polizas').delete().eq('id', p.id);
+    const { error: errPolDel } = await sb.from('fz_polizas').delete().eq('id', p.id);
+    if (!errPolDel) await adjuntosEliminarDespues(dAdjP); // 06.79
     for (const facturaId of [...new Set(facturasVinculadas)]) await sincronizarPagoDesdePolizas(businessId, facturaId);
     for (const facturaId of [...new Set(facturasClienteVinculadas)]) await sincronizarCobroDesdePolizas(businessId, facturaId);
     registrarAuditoria(businessId, 'eliminar', 'Pólizas', `Póliza #${p.numero ?? '—'} (${p.fecha || ''}) — ${p.concepto || 'sin concepto'}`);
