@@ -633,7 +633,7 @@ input.cell:focus,select.cell:focus{outline:none;border-color:var(--navy-3);backg
 #movWorkspace .mov-datos-grid>#movDescField{grid-column:1/-1;}
 #movWorkspace .mov-datos-grid:has(#movReferenciaWrap:not([style*="none"])):has(#movConceptoWrap:not([style*="none"]))>#movDescField{grid-column:span 4;}
 #movWorkspace .mov-imp-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;}
-#movWorkspace #movCargos,#movWorkspace #movDepositos{height:58px;font-size:22px;font-weight:700;text-align:right;}
+#movWorkspace #movCargos,#movWorkspace #movDepositos{height:42px;font-size:17px;font-weight:700;text-align:right;}
 #movWorkspace #movCargos.mov-imp-cero,#movWorkspace #movDepositos.mov-imp-cero{background:#f3f5f9;color:var(--muted);font-weight:600;}
 #movWorkspace #movCargos.mov-imp-activo,#movWorkspace #movDepositos.mov-imp-activo{background:#fff9ea;border-color:#d9be7e;}
 #movWorkspace .mov-clasif-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;}
@@ -678,7 +678,7 @@ input.cell:focus,select.cell:focus{outline:none;border-color:var(--navy-3);backg
 #movWorkspace.doc-workspace-split .mov-card-titulo{margin-bottom:8px;}
 #movWorkspace.doc-workspace-split .mov-datos-grid,#movWorkspace.doc-workspace-split .mov-imp-grid,#movWorkspace.doc-workspace-split .mov-clasif-grid{gap:10px 12px;}
 #movWorkspace.doc-workspace-split .mov-card-resumen .mov-mini{padding:8px 12px;}
-#movWorkspace.doc-workspace-split #movCargos,#movWorkspace.doc-workspace-split #movDepositos{height:44px;font-size:19px;}
+#movWorkspace.doc-workspace-split #movCargos,#movWorkspace.doc-workspace-split #movDepositos{height:38px;font-size:16px;}
 #movWorkspace.doc-workspace-split .mov-card-soporte .doc-adjunto-bloque{min-height:0;padding:6px 8px;gap:4px;border:1px solid var(--line);background:#fff;align-items:stretch;text-align:left;}
 #movWorkspace.doc-workspace-split #movCardSoporte .mov-card-titulo{display:none;}
 #movWorkspace.doc-workspace-split .mov-card-soporte .doc-adjunto-agregar{padding:4px 0;border:none;background:none;text-decoration:underline;font-weight:500;}
@@ -3978,12 +3978,13 @@ Transacciones recurrentes
       <select id="movSubcuenta"></select>
     </div>
     <div id="movMultiToggleWrap" style="display:none;margin:-4px 0 10px;">
-      <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;"><input type="checkbox" id="movMultiChk"> Esta nota o factura trae varios conceptos (ej. verduras y proteínas)</label>
+      <button type="button" class="btn btn-ghost btn-sm" id="movMultiIniciar">+ Agregar concepto</button>
+      <span style="font-size:11.5px;color:var(--muted);margin-left:6px;">Si la nota o factura trae varios conceptos (ej. verduras y proteínas)</span>
     </div>
     <div id="movMultiWrap" style="display:none;border:1.5px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:12px;">
       <div style="font-size:11px;font-weight:700;letter-spacing:.03em;color:var(--muted);text-transform:uppercase;margin-bottom:8px;">Conceptos del gasto</div>
       <div id="movMultiLineas"></div>
-      <button type="button" class="btn btn-ghost btn-sm" id="movMultiAgregar" style="margin-top:6px;">+ Agregar concepto</button>
+      <button type="button" class="btn btn-ghost btn-sm" id="movMultiAgregar" style="margin-top:6px;">+ Agregar concepto</button> <button type="button" class="btn btn-ghost btn-sm" id="movMultiVolver" style="margin-top:6px;display:none;">Volver a un solo concepto</button>
       <div id="movMultiTotal" style="margin-top:10px;font-size:13px;font-weight:600;text-align:right;"></div>
       <p style="font-size:11px;color:var(--muted);margin-top:6px;">El Cargo es la suma de los conceptos. Se guarda como un solo gasto agrupado: cada concepto queda en su subcuenta y, si desglosa IVA, con su propio IVA.</p>
     </div>
@@ -4132,7 +4133,7 @@ Transacciones recurrentes
 </div>
 
 <script src="/config.js"></script>
-<script src="/app.js?v=2026-11-06.70"></script>
+<script src="/app.js?v=2026-11-06.71"></script>
 <div id="alertasPanel" class="alertas-panel" role="dialog" aria-label="Alertas de la Revisión de consistencia" hidden></div>
 </body>
 </html>
