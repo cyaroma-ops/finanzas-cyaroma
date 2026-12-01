@@ -29201,7 +29201,7 @@ function busquedaPintar(cargandoServidor) {
 // El respaldo anterior por negocio (Excel/JSON) cubre solo 14 de estas tablas; este las cubre todas.
 // ============================================================================================================
 // Versión de la app: se muestra al final de Configuración y va también en index.html como app.js?v=… para que los navegadores (sobre todo el iPhone) bajen la copia nueva en cada entrega.
-const APP_VERSION = '2026-11-06.73';
+const APP_VERSION = '2026-11-06.74';
 // ===== Direcciones propias por pantalla (2026-11-05.3) ============================================================
 // /negocio/pantalla[/subvista][?mes=AAAA-MM]. La dirección se CONSTRUYE del estado de la app y el estado se RESTAURA de la dirección:
 // por eso Regresar/Adelante, recargar y abrir un enlace funcionan sin tocar cada pantalla. Solo se activa en la raíz del sitio.
@@ -29446,7 +29446,23 @@ async function respaldoListarArchivos(bucket, prefijo = '', fallos = null) { // 
       for (const e of pag) { const ruta = prefijo ? `${prefijo}/${e.name}` : e.name; if (e.id === null || e.id === undefined) carpetas.push(ruta); else out.push({ ruta, bytes: Number(e.metadata && e.metadata.size) || 0 }); }
       if (pag.length < 100) break; offset += 100;
     }
-  } catch (e) { if (!fallos) throw e; fallos.push(`${bucket}/${prefijo || '(raíz)'}: ${(e && e.message) || e}`); }
+  } catch (e) {
+    if (!fallos) throw e;
+    // 06.74 — Una carpeta con miles de subcarpetas (p. ej. una por factura) puede agotar el tiempo al paginar. Se vuelve a listar PARTIDA por la primera letra del nombre
+    // (0-9, a-f: los nombres son UUID); si aun así alguna parte falla, se anota. Lo ya leído en el intento general se descarta para no duplicar.
+    out.length = 0; carpetas.length = 0; let partidasFallidas = 0;
+    for (const ch of '0123456789abcdef') {
+      let off = 0;
+      try {
+        for (;;) {
+          const pag = await respaldoReintentar(async () => { const { data, error } = await sb.storage.from(bucket).list(prefijo, { limit: 100, offset: off, search: ch, sortBy: { column: 'name', order: 'asc' } }); if (error) throw error; return data || []; }, 3);
+          for (const x of pag) { if (!String(x.name).toLowerCase().startsWith(ch)) continue; const ruta = prefijo ? `${prefijo}/${x.name}` : x.name; if (x.id === null || x.id === undefined) carpetas.push(ruta); else out.push({ ruta, bytes: Number(x.metadata && x.metadata.size) || 0 }); }
+          if (pag.length < 100) break; off += 100;
+        }
+      } catch (e2) { partidasFallidas++; }
+    }
+    if (partidasFallidas) fallos.push(`${bucket}/${prefijo || '(raíz)'}: ${(e && e.message) || e} (${partidasFallidas} de 16 partes tampoco se pudieron listar)`);
+  }
   let k = 0; // subcarpetas: 4 a la vez
   await Promise.all(Array.from({ length: Math.min(4, carpetas.length) }, async () => { while (k < carpetas.length) { const c = carpetas[k++]; out.push(...await respaldoListarArchivos(bucket, c, fallos)); } }));
   return out;
@@ -29484,18 +29500,27 @@ async function respaldoConstruir({ incluirArchivos, alProgreso, control }) {
       cancelado(); avisar({ fase: 'listando', nombre: bucket });
       const { lista, fallos } = await respaldoListarBucket(bucket, Object.keys(nombreNeg));
       const enTabla = new Set(esperadasDe[bucket] || []), enStorage = new Set(lista.map(x => x.ruta));
-      const sinRegistro = lista.filter(x => !enTabla.has(x.ruta)), sinArchivo = [...enTabla].filter(r => !enStorage.has(r));
+      const sinRegistro = lista.filter(x => !enTabla.has(x.ruta));
+      // 06.74 — Lo que fz_adjuntos / fz_cfdi dice que existe y el listado no vio (p. ej. carpeta que agotó el tiempo) NO se da por perdido: se baja por su ruta exacta. Solo si esa descarga falla se declara faltante.
+      const noListadas = [...enTabla].filter(r => !enStorage.has(r)), sinArchivo = [], recuperadas = [];
+      for (let q = 0; q < noListadas.length; q++) {
+        cancelado(); avisar({ fase: 'archivos', bucket, i: q + 1, n: noListadas.length, nombre: noListadas[q] });
+        try { const data = await respaldoReintentar(async () => { const { data, error } = await sb.storage.from(bucket).download(noListadas[q]); if (error || !data) throw error || new Error('vacío'); return data; }, 2); recuperadas.push({ ruta: noListadas[q], data, bytes: Number(data.size) || 0 }); }
+        catch (e) { sinArchivo.push(noListadas[q]); }
+      }
+      recuperadas.forEach(x => { lista.push({ ruta: x.ruta, bytes: x.bytes, _data: x.data }); enStorage.add(x.ruta); });
       const porNeg = {}; const neg = (id) => (porNeg[id] = porNeg[id] || { nombre: nombreNeg[id] || '', enStorage: 0, esperadosEnTabla: 0, incluidos: 0, omitidos: 0 });
       lista.forEach(x => { neg(respaldoNegocioDeRuta(x.ruta)).enStorage++; }); [...enTabla].forEach(r => { neg(respaldoNegocioDeRuta(r)).esperadosEnTabla++; });
-      man.archivos.porBucket[bucket] = { enStorage: lista.length, esperadosEnTabla: enTabla.size, listadoCompleto: fallos.length === 0, carpetasConFallo: fallos, sinRegistro: sinRegistro.map(x => ({ ruta: x.ruta, ...respaldoPadreDeRuta(x.ruta) })), sinArchivo, porNegocio: porNeg };
-      if (fallos.length) man.avisos.push(`${bucket}: el listado quedó INCOMPLETO en ${fallos.length} carpeta(s) tras reintentar (${fallos.slice(0, 2).join(' | ')}). El respaldo de ese almacén puede no estar completo.`);
-      if (sinArchivo.length) man.errores.push(`${bucket}: ${sinArchivo.length} registro(s) apuntan a un archivo que NO está en Storage (ver manifiesto.json).`);
+      man.archivos.porBucket[bucket] = { enStorage: lista.length - 0, esperadosEnTabla: enTabla.size, listadoCompleto: fallos.length === 0, carpetasConFallo: fallos, recuperadasPorRuta: recuperadas.length, sinRegistro: sinRegistro.map(x => ({ ruta: x.ruta, ...respaldoPadreDeRuta(x.ruta) })), sinArchivo, porNegocio: porNeg };
+      if (fallos.length) man.avisos.push(`${bucket}: el listado quedó INCOMPLETO en ${fallos.length} carpeta(s) tras reintentar (${fallos.slice(0, 2).join(' | ')}). Los archivos que tienen registro sí se incluyeron (se bajan por su ruta); lo que podría faltar es detectar archivos SIN registro en esa carpeta.`);
+      if (recuperadas.length) man.avisos.push(`${bucket}: ${recuperadas.length} archivo(s) no salieron en el listado pero se recuperaron bajándolos por su ruta (incluidos en el respaldo).`);
+      if (sinArchivo.length) man.errores.push(`${bucket}: ${sinArchivo.length} registro(s) apuntan a un archivo que NO está en Storage (se intentó bajarlos uno por uno y falló; ver manifiesto.json).`);
       if (sinRegistro.length) man.avisos.push(`${bucket}: ${sinRegistro.length} archivo(s) en Storage sin registro en ${bucket === 'adjuntos' ? 'fz_adjuntos' : 'fz_cfdi'} (se incluyeron en el respaldo; lista en archivos_sin_registro.csv).`);
       sinRegistro.forEach(x => { const p = respaldoPadreDeRuta(x.ruta); sinRegistroCsv.push([bucket, x.ruta, x.bytes, p.tabla, p.registro_id, idsPadre[p.tabla] ? (idsPadre[p.tabla].has(p.registro_id) ? 'sí' : 'no') : '(no aplica)', nombreNeg[respaldoNegocioDeRuta(x.ruta)] || respaldoNegocioDeRuta(x.ruta)]); });
       for (let i = 0; i < lista.length; i++) {
         cancelado(); const a = lista[i], n = neg(respaldoNegocioDeRuta(a.ruta)); avisar({ fase: 'archivos', bucket, i: i + 1, n: lista.length, nombre: a.ruta });
         if (man.archivos.bytes + a.bytes > RESPALDO_MAX_ARCHIVOS_BYTES) { man.archivos.omitidos.push(`${bucket}/${a.ruta} (se alcanzó el tope de ${Math.round(RESPALDO_MAX_ARCHIVOS_BYTES / 1048576)} MB)`); n.omitidos++; continue; }
-        try { const data = await respaldoReintentar(async () => { const { data, error } = await sb.storage.from(bucket).download(a.ruta); if (error || !data) throw error || new Error('vacío'); return data; }, 3); zip.file(`archivos/${bucket}/${a.ruta}`, data); man.archivos.incluidos++; man.archivos.bytes += a.bytes; n.incluidos++; }
+        try { const data = a._data || await respaldoReintentar(async () => { const { data, error } = await sb.storage.from(bucket).download(a.ruta); if (error || !data) throw error || new Error('vacío'); return data; }, 3); zip.file(`archivos/${bucket}/${a.ruta}`, data); man.archivos.incluidos++; man.archivos.bytes += a.bytes; n.incluidos++; }
         catch (e) { man.archivos.omitidos.push(`${bucket}/${a.ruta} (${(e && e.message) || 'no se pudo descargar'})`); n.omitidos++; }
       }
     }
