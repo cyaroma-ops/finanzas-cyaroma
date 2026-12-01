@@ -3977,7 +3977,7 @@ const TABLAS_RESPALDO = [
 async function obtenerDatosRespaldo(businessId) {
   const datos = {};
   for (const t of TABLAS_RESPALDO) {
-    const { data, error } = await sb.from(t.tabla).select('*').eq('business_id', businessId);
+    const { data, error } = await fetchTodasLasPaginas(() => sb.from(t.tabla).select('*').eq('business_id', businessId).order('id')); // 06.75: por páginas (antes se cortaba en 1,000 filas)
     if (error) { console.error('Error respaldando ' + t.tabla, error); datos[t.nombre] = []; }
     else datos[t.nombre] = data || [];
   }
@@ -13962,6 +13962,7 @@ async function renderConfiguracion() {
       ${tarjetaConfigHtml('cfgAuditoria', 'Auditoría', b ? `Quién creó, editó o eliminó cada registro en ${escHtml(b.name)}.` : 'Selecciona un negocio para ver su auditoría.')}
       ${STATE.esAdministrador ? tarjetaConfigHtml('cfgMfa', 'Autenticación de dos pasos', 'Protege tu cuenta con un código adicional al iniciar sesión.') : ''}
       ${STATE.esAdministrador ? tarjetaConfigHtml('cfgRespaldo', 'Respaldo completo', respaldoEstadoHtml()) : ''}
+      ${STATE.esAdministrador && b ? tarjetaConfigHtml('cfgRespaldoNegocio', 'Respaldo de este negocio', `${escHtml(b.name)}: ZIP con todas sus tablas y sus archivos. ` + respaldoNegocioEstadoHtml(b.id)) : ''}
       ${STATE.esAdministrador ? tarjetaConfigHtml('cfgRestaurarArchivos', 'Restaurar archivos', 'Vuelve a subir los adjuntos y XML de CFDI de un respaldo completo. No sobrescribe nada y comprueba que no falte ninguno.') : ''}
     `)}
     <p style="font-size:13px;font-weight:700;color:var(--navy-1);margin-bottom:10px;">Análisis</p>
@@ -13975,6 +13976,7 @@ async function renderConfiguracion() {
   ir('cfgNegocios', 'negocios');
   ir('cfgAuditoria', 'auditoria');
   const respBtn = document.getElementById('cfgRespaldo'); if (respBtn) respBtn.addEventListener('click', () => abrirRespaldoCompleto());
+  const respNegBtn = document.getElementById('cfgRespaldoNegocio'); if (respNegBtn && b) respNegBtn.addEventListener('click', () => abrirRespaldoNegocio(b.id, b.name));
   const raBtn = document.getElementById('cfgRestaurarArchivos'); if (raBtn) raBtn.addEventListener('click', () => abrirRestaurarArchivos());
   const cierreBtn = document.getElementById('cfgCierre');
   if (cierreBtn) cierreBtn.addEventListener('click', () => { if (b) abrirModalCierrePeriodo(b.id); else toast('Selecciona un negocio primero.', 'error'); });
@@ -14019,6 +14021,7 @@ async function renderNegocios() {
               <td style="white-space:nowrap;">
                 <button class="btn btn-ghost btn-sm negocio-respaldo-excel" data-id="${n.id}" data-nombre="${escAttr((n.name||''))}">Excel</button>
                 <button class="btn btn-ghost btn-sm negocio-respaldo-json" data-id="${n.id}" data-nombre="${escAttr((n.name||''))}">JSON</button>
+                <button class="btn btn-ghost btn-sm negocio-respaldo-zip" data-id="${n.id}" data-nombre="${escAttr((n.name||''))}" title="ZIP con todas las tablas del negocio y sus archivos">Respaldo completo (ZIP)</button>
               </td>
               <td><button class="btn btn-ghost btn-sm negocio-editar" data-id="${n.id}">Editar</button></td>
             </tr>`).join('') : `<tr><td colspan="5" class="empty">Aún no hay negocios registrados.</td></tr>`}
@@ -14039,6 +14042,7 @@ async function renderNegocios() {
   }));
   el.querySelectorAll('.negocio-respaldo-excel').forEach(btn => btn.addEventListener('click', () => descargarRespaldoExcel(btn.dataset.id, btn.dataset.nombre)));
   el.querySelectorAll('.negocio-respaldo-json').forEach(btn => btn.addEventListener('click', () => descargarRespaldoJSON(btn.dataset.id, btn.dataset.nombre)));
+  el.querySelectorAll('.negocio-respaldo-zip').forEach(btn => btn.addEventListener('click', () => abrirRespaldoNegocio(btn.dataset.id, btn.dataset.nombre)));
 }
 
 async function renderAuditoria() {
@@ -29201,7 +29205,7 @@ function busquedaPintar(cargandoServidor) {
 // El respaldo anterior por negocio (Excel/JSON) cubre solo 14 de estas tablas; este las cubre todas.
 // ============================================================================================================
 // Versión de la app: se muestra al final de Configuración y va también en index.html como app.js?v=… para que los navegadores (sobre todo el iPhone) bajen la copia nueva en cada entrega.
-const APP_VERSION = '2026-11-06.74';
+const APP_VERSION = '2026-11-06.75';
 // ===== Direcciones propias por pantalla (2026-11-05.3) ============================================================
 // /negocio/pantalla[/subvista][?mes=AAAA-MM]. La dirección se CONSTRUYE del estado de la app y el estado se RESTAURA de la dirección:
 // por eso Regresar/Adelante, recargar y abrir un enlace funcionan sin tocar cada pantalla. Solo se activa en la raíz del sitio.
@@ -29468,9 +29472,9 @@ async function respaldoListarArchivos(bucket, prefijo = '', fallos = null) { // 
   return out;
 }
 // Recorre el almacén POR NEGOCIO (una carpeta por business_id, más cualquier otra carpeta suelta de la raíz) para no listar todo de una vez.
-async function respaldoListarBucket(bucket, idsNegocio) {
+async function respaldoListarBucket(bucket, idsNegocio, listarRaiz = true) {
   const fallos = [], lista = [], vistos = new Set();
-  let raiz = []; try { raiz = await respaldoReintentar(async () => { const { data, error } = await sb.storage.from(bucket).list('', { limit: 1000, offset: 0 }); if (error) throw error; return data || []; }); } catch (e) { fallos.push(`${bucket}/(raíz): ${(e && e.message) || e}`); }
+  let raiz = []; try { if (!listarRaiz) throw { _sinRaiz: true }; raiz = await respaldoReintentar(async () => { const { data, error } = await sb.storage.from(bucket).list('', { limit: 1000, offset: 0 }); if (error) throw error; return data || []; }); } catch (e) { if (!(e && e._sinRaiz)) fallos.push(`${bucket}/(raíz): ${(e && e.message) || e}`); }
   const tope = new Set([...(idsNegocio || []), ...raiz.filter(e => e.id === null || e.id === undefined).map(e => e.name)]);
   raiz.filter(e => e.id !== null && e.id !== undefined).forEach(e => { lista.push({ ruta: e.name, bytes: Number(e.metadata && e.metadata.size) || 0 }); vistos.add(e.name); });
   for (const carpeta of tope) { for (const f of await respaldoListarArchivos(bucket, carpeta, fallos)) { if (!vistos.has(f.ruta)) { vistos.add(f.ruta); lista.push(f); } } }
@@ -29478,27 +29482,14 @@ async function respaldoListarBucket(bucket, idsNegocio) {
 }
 const respaldoNegocioDeRuta = (ruta) => String(ruta || '').split('/')[0] || '(sin carpeta)';
 const respaldoPadreDeRuta = (ruta) => { const p = String(ruta || '').split('/'); return p.length >= 4 ? { tabla: p[1], registro_id: p[2] } : { tabla: '', registro_id: '' }; };
-async function respaldoConstruir({ incluirArchivos, alProgreso, control }) {
-  const zip = new JSZip(), man = { tipo: 'Respaldo completo de Finanzas', fecha: new Date().toISOString(), usuario: (STATE.user && STATE.user.email) || '', tablas: {}, errores: [], avisos: [], archivos: { incluidos: 0, bytes: 0, omitidos: [] }, totalFilas: 0 };
-  const avisar = (t) => { if (alProgreso) alProgreso(t); }, cancelado = () => { if (control && control.cancelado) throw new Error('cancelado'); };
-  const datos = {}; // filas que se necesitan para comparar los archivos contra sus registros
-  for (let i = 0; i < RESPALDO_TABLAS.length; i++) {
-    cancelado(); const [tabla, orden] = RESPALDO_TABLAS[i]; avisar({ fase: 'tablas', i: i + 1, n: RESPALDO_TABLAS.length, nombre: tabla });
-    const r = await respaldoLeerTabla(tabla, orden);
-    if (r.error) { man.errores.push(`${tabla}: no se pudo leer (${r.error.message || r.error})`); man.tablas[tabla] = { filas: 0, esperado: null, ok: false }; zip.file(`datos/${tabla}.json`, '[]'); continue; }
-    const ok = r.esperado === null || r.esperado === r.filas.length; man.tablas[tabla] = { filas: r.filas.length, esperado: r.esperado, ok }; man.totalFilas += r.filas.length;
-    if (!ok) man.errores.push(`${tabla}: se esperaban ${r.esperado} filas y se leyeron ${r.filas.length}`);
-    zip.file(`datos/${tabla}.json`, JSON.stringify(r.filas));
-    if (['businesses', 'fz_adjuntos', 'fz_cfdi', 'fz_proveedores', 'fz_bancos_mov', 'fz_efectivo_mov', 'fz_polizas'].includes(tabla)) datos[tabla] = r.filas;
-  }
-  if (incluirArchivos) {
+async function respaldoIncluirArchivos({ zip, man, datos, avisar, cancelado, soloNegocios }) {
     man.archivos.porBucket = {}; const sinRegistroCsv = [['bucket', 'ruta', 'bytes', 'tabla_origen', 'registro_id', 'el_registro_padre_existe', 'negocio']];
     const nombreNeg = {}; (datos.businesses || []).forEach(b => { nombreNeg[b.id] = b.name || b.nombre || ''; });
     const idsPadre = { fz_proveedores: new Set((datos.fz_proveedores || []).map(x => x.id)), fz_bancos_mov: new Set((datos.fz_bancos_mov || []).map(x => x.id)), fz_efectivo_mov: new Set((datos.fz_efectivo_mov || []).map(x => x.id)), fz_polizas: new Set((datos.fz_polizas || []).map(x => x.id)) };
     const esperadasDe = { adjuntos: (datos.fz_adjuntos || []).map(x => x.archivo_path).filter(Boolean), cfdi: (datos.fz_cfdi || []).map(x => x.xml_path).filter(Boolean) };
     for (const bucket of RESPALDO_BUCKETS) {
       cancelado(); avisar({ fase: 'listando', nombre: bucket });
-      const { lista, fallos } = await respaldoListarBucket(bucket, Object.keys(nombreNeg));
+      const { lista, fallos } = await respaldoListarBucket(bucket, Object.keys(nombreNeg), !soloNegocios);
       const enTabla = new Set(esperadasDe[bucket] || []), enStorage = new Set(lista.map(x => x.ruta));
       const sinRegistro = lista.filter(x => !enTabla.has(x.ruta));
       // 06.74 — Lo que fz_adjuntos / fz_cfdi dice que existe y el listado no vio (p. ej. carpeta que agotó el tiempo) NO se da por perdido: se baja por su ruta exacta. Solo si esa descarga falla se declara faltante.
@@ -29526,11 +29517,137 @@ async function respaldoConstruir({ incluirArchivos, alProgreso, control }) {
     }
     if (sinRegistroCsv.length > 1) zip.file('archivos_sin_registro.csv', '\ufeff' + sinRegistroCsv.map(f => f.map(v => '"' + String(v).replace(/"/g, '""') + '"').join(',')).join('\r\n'));
     if (man.archivos.omitidos.length) man.avisos.push(`${man.archivos.omitidos.length} archivo(s) no se incluyeron: revisa manifiesto.json`);
+}
+async function respaldoConstruir({ incluirArchivos, alProgreso, control }) {
+  const zip = new JSZip(), man = { tipo: 'Respaldo completo de Finanzas', fecha: new Date().toISOString(), usuario: (STATE.user && STATE.user.email) || '', tablas: {}, errores: [], avisos: [], archivos: { incluidos: 0, bytes: 0, omitidos: [] }, totalFilas: 0 };
+  const avisar = (t) => { if (alProgreso) alProgreso(t); }, cancelado = () => { if (control && control.cancelado) throw new Error('cancelado'); };
+  const datos = {}; // filas que se necesitan para comparar los archivos contra sus registros
+  for (let i = 0; i < RESPALDO_TABLAS.length; i++) {
+    cancelado(); const [tabla, orden] = RESPALDO_TABLAS[i]; avisar({ fase: 'tablas', i: i + 1, n: RESPALDO_TABLAS.length, nombre: tabla });
+    const r = await respaldoLeerTabla(tabla, orden);
+    if (r.error) { man.errores.push(`${tabla}: no se pudo leer (${r.error.message || r.error})`); man.tablas[tabla] = { filas: 0, esperado: null, ok: false }; zip.file(`datos/${tabla}.json`, '[]'); continue; }
+    const ok = r.esperado === null || r.esperado === r.filas.length; man.tablas[tabla] = { filas: r.filas.length, esperado: r.esperado, ok }; man.totalFilas += r.filas.length;
+    if (!ok) man.errores.push(`${tabla}: se esperaban ${r.esperado} filas y se leyeron ${r.filas.length}`);
+    zip.file(`datos/${tabla}.json`, JSON.stringify(r.filas));
+    if (['businesses', 'fz_adjuntos', 'fz_cfdi', 'fz_proveedores', 'fz_bancos_mov', 'fz_efectivo_mov', 'fz_polizas'].includes(tabla)) datos[tabla] = r.filas;
   }
+  if (incluirArchivos) await respaldoIncluirArchivos({ zip, man, datos, avisar, cancelado, soloNegocios: false });
   zip.file('manifiesto.json', JSON.stringify(man, null, 2));
   zip.file('LEEME.txt', ['RESPALDO COMPLETO DE FINANZAS', `Generado: ${man.fecha}`, `Por: ${man.usuario}`, '', 'QUÉ CONTIENE', `- datos/*.json: una tabla por archivo (${RESPALDO_TABLAS.length} tablas, ${man.totalFilas} filas en total; incluye «businesses»: tus negocios y sus identificadores, de los que dependen las demás), con TODAS las filas que ese usuario podía leer (todos los negocios).`, incluirArchivos ? `- archivos/: ${man.archivos.incluidos} archivos de los almacenes ${RESPALDO_BUCKETS.join(' y ')}.` : '- No se incluyeron los archivos adjuntos ni los XML de CFDI.', '- manifiesto.json: filas por tabla, comprobación contra el conteo real, archivos esperados vs incluidos por negocio y avisos.', (incluirArchivos ? '- archivos_sin_registro.csv (si existe): archivos que están en Storage pero sin registro en fz_adjuntos/fz_cfdi.' : ''), '', 'QUÉ NO CONTIENE', '- Usuarios, contraseñas ni verificación en dos pasos de Supabase Auth (la lista de correos autorizados sí va en datos/fz_usuarios_autorizados.json).', '- Tablas de otras aplicaciones que compartan el mismo proyecto de Supabase.', '- El esquema ni las políticas de seguridad (están en schema.sql).', '', 'CUIDADOS', '- Contiene información financiera sensible: guárdalo en un lugar privado y cifrado; no lo envíes por correo.', '- Descargas periódicas: este archivo es una foto de ese momento.', '- PARA RESTAURAR: abre la página restaurar.html de tu sitio de Finanzas (no necesita iniciar sesión), elige este ZIP y sigue sus pasos. Probada con datos de prueba en una base real; conviene volver a probarla antes de necesitarla.'].join('\n'));
   return { zip, manifiesto: man };
 }
+// ============================================================================================================
+// 06.75 — RESPALDO COMPLETO DE UN NEGOCIO (ZIP propio): solo SUS filas (el filtro lo hace la base de datos), sus archivos (adjuntos y CFDI) y su manifiesto.
+//  · Tablas con business_id: se leen por páginas con .eq('business_id') y se comprueban contra su conteo real.
+//  · Tablas hijas (sin business_id propio): se leen por medio de su registro padre, que sí es del negocio.
+//  · Tablas globales (no son de ningún negocio): no van aquí; el manifiesto las lista («están en el respaldo general»).
+// ============================================================================================================
+const RESPALDO_GLOBALES = new Set(['businesses', 'fz_usuarios_autorizados', 'fz_tipos_cambio_cierre', 'fz_inpc_valores', 'fz_recargos_tasas', 'fz_dias_inhabiles_fiscales', 'fz_reglas_vencimiento_impuesto', 'fz_calendario_fiscal_validacion', 'fz_catalogo_regimenes_fiscales']);
+const RESPALDO_HIJAS = { // tabla: [columna que apunta al padre, tabla padre]
+  fz_papel_conceptos: ['papel_id', 'fz_papeles_trabajo'], fz_papel_concepto_fuentes: ['concepto_id', 'fz_papel_conceptos'], fz_papel_concepto_accesorios: ['concepto_id', 'fz_papel_conceptos'],
+  fz_papel_historial: ['papel_id', 'fz_papeles_trabajo'], fz_papel_soportes: ['papel_id', 'fz_papeles_trabajo'],
+  fz_perdidas_fiscales_actualizaciones: ['perdida_id', 'fz_perdidas_fiscales'], fz_perdidas_fiscales_aplicaciones: ['perdida_id', 'fz_perdidas_fiscales'], fz_perdidas_fiscales_cierres: ['perdida_id', 'fz_perdidas_fiscales'],
+  fz_perdidas_fiscales_historial: ['perdida_id', 'fz_perdidas_fiscales'], fz_perdidas_fiscales_soportes: ['perdida_id', 'fz_perdidas_fiscales'],
+};
+const respaldoSinColumna = (e) => !!e && /business_id|column|does not exist|42703|PGRST204|schema cache/i.test(String(e.message || e.code || e));
+async function respaldoLeerTablaNegocio(tabla, orden, businessId, cache) {
+  const ord = (q) => { (orden || []).forEach(c => { q = q.order(c); }); return q; };
+  const hija = RESPALDO_HIJAS[tabla];
+  if (!hija) {
+    const { data, error } = await fetchTodasLasPaginas(() => ord(sb.from(tabla).select('*').eq('business_id', businessId)));
+    if (error) return { error };
+    const { count, error: eC } = await sb.from(tabla).select('*', { count: 'exact', head: true }).eq('business_id', businessId);
+    return { filas: data || [], esperado: eC ? null : count };
+  }
+  const padres = cache[hija[1]]; if (!padres) return { pendiente: true };
+  const ids = padres.map(x => x.id).filter(Boolean); let filas = [], esperado = 0, esperadoOk = true;
+  for (let k = 0; k < ids.length; k += 80) {
+    const trozo = ids.slice(k, k + 80);
+    const { data, error } = await fetchTodasLasPaginas(() => ord(sb.from(tabla).select('*').in(hija[0], trozo)));
+    if (error) return { error };
+    filas = filas.concat(data || []);
+    const { count, error: eC } = await sb.from(tabla).select('*', { count: 'exact', head: true }).in(hija[0], trozo);
+    if (eC) esperadoOk = false; else esperado += count;
+  }
+  return { filas, esperado: esperadoOk ? esperado : null, via: `${hija[1]}.${hija[0]}` };
+}
+async function respaldoNegocioConstruir(businessId, nombreNegocio, { incluirArchivos, alProgreso, control }) {
+  const zip = new JSZip(), man = { tipo: 'Respaldo completo de un negocio', negocio: nombreNegocio, business_id: businessId, fecha: new Date().toISOString(), usuario: (STATE.user && STATE.user.email) || '', tablas: {}, globalesOmitidas: [], errores: [], avisos: [], archivos: { incluidos: 0, bytes: 0, omitidos: [] }, totalFilas: 0 };
+  const avisar = (t) => { if (alProgreso) alProgreso(t); }, cancelado = () => { if (control && control.cancelado) throw new Error('cancelado'); };
+  const datos = {}, paquete = {};
+  const { data: bizRows, error: eB } = await sb.from('businesses').select('*').eq('id', businessId);
+  if (eB || !(bizRows || []).length) throw new Error('No se pudo leer el negocio (' + ((eB && eB.message) || 'sin acceso') + ').');
+  datos.businesses = bizRows; paquete.businesses = bizRows; zip.file('datos/businesses.json', JSON.stringify(bizRows));
+  man.tablas.businesses = { filas: bizRows.length, esperado: 1, ok: bizRows.length === 1, via: 'id' }; man.totalFilas += bizRows.length;
+  let pendientes = RESPALDO_TABLAS.filter(([t]) => t !== 'businesses'), total = pendientes.length, hechas = 0;
+  while (pendientes.length) {
+    const siguientes = []; let progreso = false;
+    for (const [tabla, orden] of pendientes) {
+      cancelado();
+      if (RESPALDO_GLOBALES.has(tabla)) { man.globalesOmitidas.push(tabla); hechas++; progreso = true; continue; }
+      avisar({ fase: 'tablas', i: Math.min(++hechas, total), n: total, nombre: tabla });
+      const r = await respaldoLeerTablaNegocio(tabla, orden, businessId, datos);
+      if (r.pendiente) { hechas--; siguientes.push([tabla, orden]); continue; }
+      progreso = true;
+      if (r.error) {
+        if (respaldoSinColumna(r.error)) { man.avisos.push(`${tabla}: no tiene business_id ni está en la lista de tablas hijas o globales; NO se incluyó. Avísale a quien mantiene la app.`); man.tablas[tabla] = { filas: 0, esperado: null, ok: false, via: 'desconocida' }; }
+        else { man.errores.push(`${tabla}: no se pudo leer (${r.error.message || r.error})`); man.tablas[tabla] = { filas: 0, esperado: null, ok: false }; }
+        zip.file(`datos/${tabla}.json`, '[]'); paquete[tabla] = []; continue;
+      }
+      const ok = r.esperado === null || r.esperado === r.filas.length;
+      man.tablas[tabla] = { filas: r.filas.length, esperado: r.esperado, ok, via: r.via || 'business_id' }; man.totalFilas += r.filas.length;
+      if (!ok) man.errores.push(`${tabla}: se esperaban ${r.esperado} filas y se leyeron ${r.filas.length}`);
+      zip.file(`datos/${tabla}.json`, JSON.stringify(r.filas)); paquete[tabla] = r.filas; datos[tabla] = r.filas;
+    }
+    if (!progreso) { siguientes.forEach(([t]) => { man.errores.push(`${t}: su tabla padre no se pudo leer; no se incluyó.`); }); break; }
+    pendientes = siguientes;
+  }
+  if (man.globalesOmitidas.length) man.avisos.push(`${man.globalesOmitidas.length} tabla(s) globales (no pertenecen a ningún negocio) no van en este ZIP: están en el respaldo general (${man.globalesOmitidas.join(', ')}).`);
+  zip.file('negocio.json', JSON.stringify({ negocio: nombreNegocio, business_id: businessId, generado: man.fecha, datos: paquete }));
+  if (incluirArchivos) await respaldoIncluirArchivos({ zip, man, datos, avisar, cancelado, soloNegocios: true });
+  zip.file('manifiesto.json', JSON.stringify(man, null, 2));
+  zip.file('LEEME.txt', ['RESPALDO COMPLETO DE UN NEGOCIO — ' + nombreNegocio, `Generado: ${man.fecha}`, `Por: ${man.usuario}`, '',
+    'QUÉ CONTIENE', `- negocio.json: todas las tablas del negocio en un solo archivo.`, `- datos/*.json: lo mismo, una tabla por archivo (${Object.keys(man.tablas).length} tablas, ${man.totalFilas} filas), cada una comprobada contra su conteo real.`,
+    incluirArchivos ? `- archivos/: ${man.archivos.incluidos} archivos (adjuntos y XML de CFDI) de este negocio.` : '- No se incluyeron los archivos adjuntos ni los XML de CFDI.',
+    '- manifiesto.json: filas por tabla (esperado contra leído), archivos por almacén y avisos.', incluirArchivos ? '- archivos_sin_registro.csv (si existe): archivos de este negocio que están en Storage pero sin registro.' : '', '',
+    'QUÉ NO CONTIENE', '- Datos de otros negocios.', '- Tablas globales (INPC, recargos, calendario fiscal, régimenes, usuarios autorizados): están en el respaldo general.', '- Usuarios ni contraseñas de Supabase Auth.', '',
+    'USO', '- Sirve para archivar, auditar o entregar. Para RECUPERAR el sistema completo usa el respaldo general y la página de restauración.', '- Contiene información financiera sensible: guárdalo en un lugar privado.'].filter(x => x !== '' || true).join('\n'));
+  return { zip, manifiesto: man };
+}
+function respaldoNegocioEstado(businessId) { try { return JSON.parse(localStorage.getItem('finanzas_ultimo_respaldo_negocio_' + businessId) || 'null'); } catch (_) { return null; } }
+function respaldoNegocioEstadoHtml(businessId) {
+  const e = respaldoNegocioEstado(businessId);
+  if (!e || !e.fecha) return '<span style="color:var(--red);font-weight:600;">⚠ Aún no has descargado el respaldo completo de este negocio.</span>';
+  const d = respaldoDiasDesde(e.fecha), cuando = d <= 0 ? 'hoy' : (d === 1 ? 'ayer' : `hace ${d} días`), viejo = d >= RESPALDO_AVISO_DIAS;
+  return `${viejo ? '<span style="color:var(--red);font-weight:600;">⚠ ' : '<span style="color:var(--green);font-weight:600;">✓ '}Último respaldo: ${cuando}</span> (${Number(e.filas || 0).toLocaleString('es-MX')} filas${e.archivos ? ' · ' + e.archivos + ' archivos' : ''}${e.avisos ? ' · ' + e.avisos + ' aviso(s)' : ''}).`;
+}
+function abrirRespaldoNegocio(businessId, nombreNegocio) {
+  if (!STATE.esAdministrador) { toast('Solo un administrador puede descargar el respaldo completo de un negocio.', 'error'); return; }
+  const bg = document.createElement('div'); bg.className = 'modal-bg show'; bg.id = 'modalRespaldoNegocio'; const control = { cancelado: false }; let corriendo = false; const cerrar = () => { control.cancelado = true; bg.remove(); };
+  bg.innerHTML = `<div class="modal" style="width:min(540px,96vw);max-height:92vh;overflow:auto;"><h3>Respaldo completo — ${escHtml(nombreNegocio)}</h3>
+    <p style="font-size:12.5px;color:var(--muted);margin:0 0 8px;">Descarga un ZIP con <strong>todas las tablas de este negocio</strong> (solo sus filas, cada tabla comprobada contra su conteo real) y, si lo eliges, <strong>sus archivos</strong>. Solo lee: no cambia nada.</p>
+    <label style="display:flex;gap:8px;align-items:flex-start;font-size:13px;margin:8px 0;"><input type="checkbox" id="rnArchivos" checked style="margin-top:3px;"><span><strong>Incluir archivos</strong> (adjuntos y XML de CFDI de este negocio). Puede tardar y pesar bastante; tope de 400 MB.</span></label>
+    <div style="font-size:11.5px;color:var(--muted);margin-bottom:8px;">No trae datos de otros negocios ni las tablas globales (están en el respaldo general). Guárdalo en un lugar privado.</div>
+    <div id="rnBarraWrap" style="display:none;margin:8px 0;"><div style="height:8px;background:var(--line);border-radius:6px;overflow:hidden;"><div id="rnBarra" style="height:100%;width:0;background:var(--navy-1);transition:width .2s;"></div></div></div>
+    <div id="rnEstado" style="font-size:12.5px;min-height:18px;margin:6px 0 10px;"></div>
+    <div class="modal-actions"><button class="btn btn-ghost" id="rnCerrar">Cancelar</button><button class="btn btn-primary" id="rnIniciar">Descargar ZIP</button></div></div>`;
+  document.body.appendChild(bg); const $ = (id) => bg.querySelector('#' + id); $('rnCerrar').addEventListener('click', cerrar);
+  $('rnIniciar').addEventListener('click', async () => {
+    if (corriendo) return; corriendo = true; $('rnIniciar').disabled = true; $('rnArchivos').disabled = true; $('rnBarraWrap').style.display = ''; $('rnCerrar').textContent = 'Cancelar';
+    const alProgreso = (p) => { if (!bg.isConnected) return; const inc = $('rnArchivos').checked; const pct = p.fase === 'tablas' ? (p.i / p.n) * (inc ? 55 : 95) : (p.fase === 'archivos' ? 55 + (p.i / Math.max(p.n, 1)) * 40 : 55);
+      $('rnBarra').style.width = Math.min(95, pct) + '%'; $('rnEstado').textContent = p.fase === 'tablas' ? `Tabla ${p.i} de ${p.n}: ${p.nombre}` : (p.fase === 'archivos' ? `Archivo ${p.i} de ${p.n} (${p.bucket})` : `Revisando ${p.nombre}…`); };
+    try {
+      const { zip, manifiesto } = await respaldoNegocioConstruir(businessId, nombreNegocio, { incluirArchivos: $('rnArchivos').checked, alProgreso, control }); if (control.cancelado) return;
+      $('rnEstado').textContent = 'Comprimiendo…'; const blob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 6 } }); if (control.cancelado) return;
+      descargarArchivo(blob, `Respaldo ${nombreNegocio} COMPLETO - ${todayStr()}.zip`);
+      const avisos = manifiesto.errores.length + manifiesto.avisos.length; try { localStorage.setItem('finanzas_ultimo_respaldo_negocio_' + businessId, JSON.stringify({ fecha: manifiesto.fecha, filas: manifiesto.totalFilas, archivos: manifiesto.archivos.incluidos, avisos })); } catch (_) { /* sin almacenamiento */ }
+      registrarAuditoria(businessId, 'exportar', 'Negocios', `Descargó el respaldo completo (ZIP) de "${nombreNegocio}" (${manifiesto.totalFilas} filas, ${manifiesto.archivos.incluidos} archivos, ${avisos} aviso(s))`);
+      $('rnBarra').style.width = '100%'; $('rnEstado').innerHTML = `<strong style="color:var(--green);">✓ Listo.</strong> ${manifiesto.totalFilas.toLocaleString('es-MX')} filas de ${Object.keys(manifiesto.tablas).length} tablas${manifiesto.archivos.incluidos ? ` y ${manifiesto.archivos.incluidos} de ${Object.values(manifiesto.archivos.porBucket || {}).reduce((s, x) => s + x.enStorage, 0) || manifiesto.archivos.incluidos} archivos que hay en Storage` : ''}.${avisos ? `<div style="color:#9a6a00;margin-top:6px;">⚠ ${avisos} aviso(s):<br>${[...manifiesto.errores, ...manifiesto.avisos].slice(0, 8).map(revEsc).join('<br>')}<br>El detalle completo está en manifiesto.json dentro del ZIP.</div>` : ' Todas las tablas coinciden con su conteo real.'}`;
+      $('rnCerrar').textContent = 'Cerrar'; const c = document.getElementById('cfgRespaldoNegocio'); if (c) { const p = c.querySelector('p'); if (p) p.innerHTML = respaldoNegocioEstadoHtml(businessId); }
+    } catch (e) { if (control.cancelado || (e && e.message === 'cancelado')) return; $('rnEstado').innerHTML = `<span style="color:var(--red);">No se pudo completar: ${revEsc((e && e.message) || e)}</span>`; $('rnIniciar').disabled = false; $('rnArchivos').disabled = false; corriendo = false; }
+  });
+}
+
 function abrirRespaldoCompleto() {
   if (!STATE.esAdministrador) { toast('Solo un administrador puede descargar el respaldo completo.', 'error'); return; }
   const avisoAnterior = document.getElementById('avisoRespaldo'); if (avisoAnterior) avisoAnterior.remove();
