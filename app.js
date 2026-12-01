@@ -3233,6 +3233,8 @@ async function renderMiDashboard() {
       <div class="hint" style="padding:8px 14px 12px;font-size:12px;">«Revisión» no se calcula sola (es pesada): pulsa «Revisar todos». «Respaldo» muestra el último ZIP descargado desde este navegador.</div>
     </div>
 
+    <div id="mdResultados"></div>
+
     <div class="grid-2 dash-charts-grid" style="align-items:stretch;">
       <div class="card">
         <div class="card-head"><h3>Ventas del mes por negocio</h3><span class="hint">${STATE.currentMonth}</span></div>
@@ -3287,9 +3289,152 @@ async function renderMiDashboard() {
   on('mdUsuarios', () => openUsuariosModal());
   on('mdComparativo', () => irASeccion('comparativo'));
   on('mdMfa', async () => { document.getElementById('modalMfa').classList.add('show'); await renderModalMfa(); });
+  miDashResultadosPintar();
   miDashReportesPintar();
 }
 /* ===== fin 06.76 ===== */
+
+/* ============================================================
+   06.78 — RESULTADOS POR MES de todos los negocios (Mi Dashboard)
+   Solo LEE. Por cada negocio y mes calcula exactamente lo que calcula el Estado de Resultados anual (mismas funciones, mismo orden):
+   ingresos, costos, utilidad bruta, gastos y utilidad. No toca el motor financiero ni el fiscal ni su catálogo: solo recoge totales.
+   ============================================================ */
+async function miDashResultadosNegocio(b, mesesYm) {
+  const [conceptosVenta, conceptos, subcuentas, mayores, conceptosSistema] = await Promise.all([
+    loadConceptosVenta(b.id), loadConceptos(b.id), loadSubcuentas(b.id), loadCuentasMayor(b.id), loadConceptosSistema(b.id),
+  ]);
+  const porCatPL = { efectivo: conceptos.filter(c => c.categoria === 'efectivo'), tarjetas: conceptos.filter(c => c.categoria === 'tarjetas'), bancos: conceptos.filter(c => c.categoria === 'bancos'), cxc: conceptos.filter(c => c.categoria === 'cxc'), propinas: conceptos.filter(c => c.categoria === 'propinas') };
+  const datosPorMes = await cargarDatosMotorPorMes(b.id, mesesYm);
+  return Promise.all(mesesYm.map(async (ym) => {
+    const { periodo, datos: datosGC2, ventas: v } = datosPorMes[ym];
+    const ventas = ventasAfectaFueraDeSuRegistro(b.id) ? v : [];
+    const ingresosPorConcepto = conceptosVenta.map(c => ventas.reduce((s, r) => s + (Number((r.venta_data || {})[c.id]) || 0), 0));
+    const totalIngresosVentas = conceptosVenta.reduce((s, c, idx) => s + (c.tipo === 'resta' ? -ingresosPorConcepto[idx] : ingresosPorConcepto[idx]), 0);
+    const gastosOperativos = ventas.reduce((s, r) => s + (Number(r.gastos) || 0), 0);
+    let diffPeriodo = 0;
+    ventas.forEach(r => { diffPeriodo += computeRowDiffs(r, conceptosVenta, porCatPL, conceptosSistema).difTotal; });
+    const faltanteCaja = diffPeriodo > 0 ? diffPeriodo : 0;
+    const sobranteCaja = diffPeriodo < 0 ? -diffPeriodo : 0;
+    const [gClas, gCostos] = await Promise.all([
+      computeGastosClasificados(b.id, periodo, subcuentas, mayores, 'gasto', false, datosGC2),
+      computeGastosClasificados(b.id, periodo, subcuentas, mayores, 'costo', false, datosGC2),
+    ]);
+    const iPoliza = await computeIngresosPoliza(b.id, periodo, subcuentas, mayores, false, datosGC2.filasMotor);
+    const gananciaCambiaria = await computeGananciaCambiaria(b.id, periodo);
+    const totalIngresosFinal = totalIngresosVentas + sobranteCaja + iPoliza.total + gananciaCambiaria;
+    const utilidadBruta = totalIngresosFinal - gCostos.totalClasificado;
+    const gastosTotales = gastosOperativos + gClas.totalClasificado + gClas.sinClasificar + faltanteCaja;
+    return { ym, ingresos: totalIngresosFinal, costos: gCostos.totalClasificado, utilidadBruta, gastos: gastosTotales, utilidad: utilidadBruta - gastosTotales };
+  }));
+}
+const MD_RES_FILAS = [
+  { k: 'ingresos', t: 'Ingresos', negr: true }, { k: 'costos', t: 'Costos' }, { p: 'costos', t: '% costos' },
+  { k: 'utilidadBruta', t: 'Utilidad bruta', negr: true }, { p: 'utilidadBruta', t: '% utilidad bruta' },
+  { k: 'gastos', t: 'Gastos' }, { p: 'gastos', t: '% gastos' },
+  { k: 'utilidad', t: 'Utilidad', total: true }, { p: 'utilidad', t: 'Margen (% utilidad)' },
+];
+const MD_RES_MEDIDAS = [['ingresos', 'Ingresos'], ['costos', 'Costos'], ['gastos', 'Gastos'], ['utilidadBruta', 'Utilidad bruta'], ['utilidad', 'Utilidad'], ['margen', 'Margen %']];
+const mdResEtiqueta = (ym) => `${MESES_LARGO[Number(ym.slice(5, 7)) - 1].slice(0, 3)} ${ym.slice(2, 4)}`;
+const mdResPct = (v, base) => base ? (v / base * 100) : null;
+const mdResPctTxt = (v, base) => { const p = mdResPct(v, base); return p === null ? '—' : p.toFixed(1) + '%'; };
+function mdResSerie(meses, bizIds) {   // suma de los negocios pedidos, mes a mes
+  const R = MIDASH.res; const base = meses.map(ym => ({ ym, ingresos: 0, costos: 0, utilidadBruta: 0, gastos: 0, utilidad: 0 }));
+  bizIds.forEach(id => { const d = R.datos[id]; if (!d) return; d.forEach((m, i) => { ['ingresos', 'costos', 'utilidadBruta', 'gastos', 'utilidad'].forEach(k => { base[i][k] += m[k]; }); }); });
+  return base;
+}
+function mdResTotal(serie) { const t = { ingresos: 0, costos: 0, utilidadBruta: 0, gastos: 0, utilidad: 0 }; serie.forEach(m => Object.keys(t).forEach(k => { t[k] += m[k]; })); return t; }
+function mdResFilasDatos(serie) {   // filas listas (etiqueta, valores por mes, total, tipo) para pantalla y Excel
+  const tot = mdResTotal(serie);
+  return MD_RES_FILAS.map(f => f.k
+    ? { t: f.t, negr: f.negr, total: f.total, tipo: 'monto', vals: serie.map(m => m[f.k]), tot: tot[f.k] }
+    : { t: f.t, tipo: 'pct', vals: serie.map(m => mdResPct(m[f.p], m.ingresos)), tot: mdResPct(tot[f.p], tot.ingresos) });
+}
+function mdResMatriz(medida, meses, activos) {   // negocios × meses para una medida
+  const R = MIDASH.res;
+  const valor = (m) => medida === 'margen' ? mdResPct(m.utilidad, m.ingresos) : m[medida];
+  const filas = activos.filter(b => R.datos[b.id]).map(b => { const d = R.datos[b.id]; const t = mdResTotal(d); return { nombre: b.name, vals: d.map(valor), tot: valor(t) }; });
+  const cons = mdResSerie(meses, activos.filter(b => R.datos[b.id]).map(b => b.id)); const tc = mdResTotal(cons);
+  filas.push({ nombre: 'Total (todos)', total: true, vals: cons.map(valor), tot: valor(tc) });
+  return filas;
+}
+async function miDashResultadosCalcular() {
+  const R = MIDASH.res; if (R.ocupado) return;
+  const meses = repMesesEntre(R.desde, R.hasta);
+  if (!(R.desde && R.hasta && R.desde <= R.hasta)) { toast('Revisa el periodo: «Desde» no puede ser posterior a «Hasta».', 'error'); return; }
+  if (meses.length > 36) { toast('Elige 36 meses o menos por vez.', 'error'); return; }
+  R.ocupado = true; R.datos = {}; R.errores = {}; R.meses = meses; miDashResultadosPintar();
+  const activos = STATE.businesses.filter(b => b.active !== false); let hechos = 0, sig = 0;
+  const est = (t) => { const e = document.getElementById('mdResEstado'); if (e) e.textContent = t; };
+  est(`Calculando 0 de ${activos.length}…`);
+  const obrero = async () => { for (;;) { const k = sig++; if (k >= activos.length) return; const b = activos[k];
+    try { R.datos[b.id] = await miDashResultadosNegocio(b, meses); } catch (err) { console.error('Resultados por mes:', b.name, err); R.errores[b.id] = (err && err.message) || String(err); }
+    hechos++; est(`Calculando ${hechos} de ${activos.length}…`); } };
+  try { await Promise.all([obrero(), obrero()]); R.listo = true; } finally { R.ocupado = false; if (document.getElementById('mdResultados')) miDashResultadosPintar(); }
+}
+function miDashResultadosExcel() {
+  const R = MIDASH.res; if (!R.listo) return; const activos = STATE.businesses.filter(b => b.active !== false).filter(b => R.datos[b.id]);
+  const meses = R.meses, enc = ['Concepto', ...meses.map(mdResEtiqueta), 'Total'];
+  const wb = XLSX.utils.book_new(); const usados = new Set();
+  const hoja = (nombre, filas) => { let n = String(nombre).replace(/[\\\/?*\[\]:]/g, ' ').trim().slice(0, 31) || 'Hoja'; let i = 2; while (usados.has(n.toLowerCase())) n = n.slice(0, 28) + ' ' + (i++); usados.add(n.toLowerCase()); XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(filas), n); return wb.Sheets[n]; };
+  const aFilas = (f) => f.map(r => r.tipo === 'pct' ? [r.t, ...r.vals.map(v => v === null ? '' : v / 100), r.tot === null ? '' : r.tot / 100] : [r.t, ...r.vals, r.tot]);
+  const marcaPct = (ws, f) => { f.forEach((r, i) => { if (r.tipo === 'pct') for (let c = 1; c <= meses.length + 1; c++) { const ref = XLSX.utils.encode_cell({ r: i + 1, c }); if (ws[ref] && typeof ws[ref].v === 'number') ws[ref].z = '0.0%'; } }); };
+  const dets = (serie) => mdResFilasDatos(serie);
+  { const f = dets(mdResSerie(meses, activos.map(b => b.id))); const ws = hoja('Consolidado', [enc, ...aFilas(f)]); marcaPct(ws, f); }
+  activos.forEach(b => { const f = dets(mdResSerie(meses, [b.id])); const ws = hoja(b.name, [enc, ...aFilas(f)]); marcaPct(ws, f); });
+  { const filas = [['Comparativo entre negocios — ' + repEtiquetaMes(R.desde) + (R.desde === R.hasta ? '' : ' a ' + repEtiquetaMes(R.hasta))]]; const marcas = [];
+    MD_RES_MEDIDAS.forEach(([k, t]) => { filas.push([]); filas.push([t, ...meses.map(mdResEtiqueta), 'Total']); mdResMatriz(k, meses, activos).forEach(r => { marcas.push([filas.length, k === 'margen']); filas.push([r.nombre, ...r.vals.map(v => v === null ? '' : (k === 'margen' ? v / 100 : v)), r.tot === null ? '' : (k === 'margen' ? r.tot / 100 : r.tot)]); }); });
+    const ws = hoja('Comparativo', filas); marcas.forEach(([fi, esPct]) => { if (esPct) for (let c = 1; c <= meses.length + 1; c++) { const ref = XLSX.utils.encode_cell({ r: fi, c }); if (ws[ref] && typeof ws[ref].v === 'number') ws[ref].z = '0.0%'; } }); }
+  XLSX.writeFile(wb, `Resultados por mes - todos los negocios - ${R.desde === R.hasta ? R.desde : R.desde + ' a ' + R.hasta}.xlsx`);
+}
+function miDashResultadosPintar() {
+  const cont = document.getElementById('mdResultados'); if (!cont) return;
+  if (!MIDASH.res) { const a = repAtajo('anio'); MIDASH.res = { desde: a.desde, hasta: a.hasta, datos: {}, errores: {}, meses: [], listo: false, ocupado: false, medida: 'utilidad', detalle: 'todos' }; }
+  const R = MIDASH.res, activos = STATE.businesses.filter(b => b.active !== false), valido = R.desde && R.hasta && R.desde <= R.hasta;
+  const meses = R.listo || R.ocupado ? R.meses : [];
+  const hayErr = Object.keys(R.errores || {});
+  let cuerpo = '';
+  if (R.ocupado) cuerpo = `<div class="empty" id="mdResEstado">Calculando…</div>`;
+  else if (!R.listo) cuerpo = `<div class="empty">Elige el periodo y pulsa «Calcular». No se calcula solo porque lee el año completo de cada negocio.</div>`;
+  else {
+    const okIds = activos.filter(b => R.datos[b.id]).map(b => b.id);
+    const detalleOk = R.detalle === 'todos' || okIds.includes(R.detalle);
+    const serie = mdResSerie(meses, R.detalle === 'todos' || !detalleOk ? okIds : [R.detalle]); const filas = mdResFilasDatos(serie);
+    const celda = (f, v) => f.tipo === 'pct' ? (v === null ? '—' : v.toFixed(1) + '%') : fmt(v);
+    const estilo = (f, v) => f.tipo === 'pct' ? 'color:var(--muted);font-style:italic;font-size:12px;' : (f.total ? `font-weight:800;color:${v >= 0 ? 'var(--green)' : 'var(--red)'};` : (f.negr ? 'font-weight:700;' : (v < 0 ? 'color:var(--red);' : '')));
+    const mat = mdResMatriz(R.medida, meses, activos); const esPct = R.medida === 'margen';
+    cuerpo = `
+      ${hayErr.length ? `<div class="rep-aviso">No se pudo calcular: ${hayErr.map(id => escHtml((STATE.businesses.find(b => b.id === id) || {}).name || id)).join(', ')}. El consolidado NO los incluye.</div>` : ''}
+      <div class="rep-periodo" style="margin:4px 0 8px;align-items:flex-end;"><div class="field" style="min-width:260px;"><label>Detalle mensual de</label><select id="mdResDetalle"><option value="todos" ${R.detalle === 'todos' ? 'selected' : ''}>Todos los negocios (consolidado)</option>${activos.filter(b => R.datos[b.id]).map(b => `<option value="${escAttr(b.id)}" ${R.detalle === b.id ? 'selected' : ''}>${escHtml(b.name)}</option>`).join('')}</select></div></div>
+      <div class="table-wrap scroll-sticky"><table class="tabla-contable"><thead><tr><th>Concepto</th>${meses.map(ym => `<th class="num">${escHtml(mdResEtiqueta(ym))}</th>`).join('')}<th class="num">Total</th></tr></thead><tbody>
+        ${filas.map(f => `<tr class="${f.total ? 'total-row' : ''}"><td style="${f.tipo === 'pct' ? 'padding-left:22px;color:var(--muted);font-style:italic;font-size:12px;' : (f.negr || f.total ? 'font-weight:700;' : '')}">${escHtml(f.t)}</td>${f.vals.map(v => `<td class="num" style="${estilo(f, v)}">${celda(f, v)}</td>`).join('')}<td class="num" style="font-weight:700;${estilo(f, f.tot)}">${celda(f, f.tot)}</td></tr>`).join('')}
+      </tbody></table></div>
+      <div class="rep-periodo" style="margin:18px 0 8px;align-items:flex-end;"><div class="field" style="min-width:220px;"><label>Comparar negocios por</label><select id="mdResMedida">${MD_RES_MEDIDAS.map(([k, t]) => `<option value="${k}" ${R.medida === k ? 'selected' : ''}>${escHtml(t)}</option>`).join('')}</select></div></div>
+      <div class="table-wrap scroll-sticky"><table class="tabla-contable"><thead><tr><th>Negocio</th>${meses.map(ym => `<th class="num">${escHtml(mdResEtiqueta(ym))}</th>`).join('')}<th class="num">Total</th></tr></thead><tbody>
+        ${mat.map(r => `<tr class="${r.total ? 'total-row' : ''}"><td style="${r.total ? 'font-weight:700;' : 'font-weight:600;'}">${escHtml(r.nombre)}</td>${r.vals.map(v => `<td class="num" style="${!esPct && v < 0 ? 'color:var(--red);' : ''}">${v === null ? '—' : (esPct ? v.toFixed(1) + '%' : fmt(v))}</td>`).join('')}<td class="num" style="font-weight:700;${!esPct && r.tot < 0 ? 'color:var(--red);' : ''}">${r.tot === null ? '—' : (esPct ? r.tot.toFixed(1) + '%' : fmt(r.tot))}</td></tr>`).join('')}
+      </tbody></table></div>
+      <div class="hint" style="margin-top:8px;font-size:12px;">Ingresos = total del Estado de Resultados de cada negocio (ventas y demás ingresos). Cada negocio usa su propio catálogo; aquí solo se suman los totales. Un negocio sin cuentas de costos muestra $0 en costos.</div>`;
+  }
+  cont.innerHTML = `
+    <div class="card">
+      <div class="card-head"><h3>Resultados por mes — todos los negocios</h3><span class="hint">${R.listo && !R.ocupado ? escHtml(repPeriodoTxt(R)) : ''}</span></div>
+      <div class="rep-atajos"><button class="btn btn-ghost btn-sm" data-mdr-atajo="anio">Este año</button><button class="btn btn-ghost btn-sm" data-mdr-atajo="anioant">Año anterior</button><button class="btn btn-ghost btn-sm" data-mdr-atajo="12m">Últimos 12 meses</button></div>
+      <div class="rep-periodo" style="margin-bottom:10px;"><div class="field"><label>Desde (mes)</label><input type="month" id="mdResDesde" value="${escAttr(R.desde)}"></div><div class="field"><label>Hasta (mes)</label><input type="month" id="mdResHasta" value="${escAttr(R.hasta)}"></div>
+        <button class="btn btn-gold" id="mdResCalcular" ${R.ocupado || !valido ? 'disabled' : ''}>${R.listo ? 'Recalcular' : 'Calcular'}</button>
+        <button class="btn btn-ghost" id="mdResExcel" ${R.listo && !R.ocupado ? '' : 'disabled'}>Descargar Excel</button></div>
+      ${valido ? '' : '<div class="rep-aviso">«Desde» no puede ser posterior a «Hasta».</div>'}
+      ${cuerpo}
+    </div>`;
+  const reinicia = () => { R.listo = false; R.datos = {}; R.errores = {}; miDashResultadosPintar(); };
+  cont.querySelectorAll('[data-mdr-atajo]').forEach(x => x.addEventListener('click', () => { if (R.ocupado) return; let a; if (x.dataset.mdrAtajo === '12m') { const h = new Date(); const hasta = `${h.getFullYear()}-${String(h.getMonth() + 1).padStart(2, '0')}`; const d = new Date(h.getFullYear(), h.getMonth() - 11, 1); a = { desde: `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`, hasta }; } else a = repAtajo(x.dataset.mdrAtajo); if (a) { R.desde = a.desde; R.hasta = a.hasta; reinicia(); } }));
+  const eD = cont.querySelector('#mdResDesde'), eH = cont.querySelector('#mdResHasta');
+  eD.addEventListener('change', () => { if (eD.value && !R.ocupado) { R.desde = eD.value; reinicia(); } });
+  eH.addEventListener('change', () => { if (eH.value && !R.ocupado) { R.hasta = eH.value; reinicia(); } });
+  cont.querySelector('#mdResCalcular').addEventListener('click', miDashResultadosCalcular);
+  cont.querySelector('#mdResExcel').addEventListener('click', () => { try { miDashResultadosExcel(); } catch (e) { console.error(e); toast('No se pudo generar el Excel: ' + ((e && e.message) || e), 'error'); } });
+  const sd = cont.querySelector('#mdResDetalle'); if (sd) sd.addEventListener('change', () => { R.detalle = sd.value; miDashResultadosPintar(); });
+  const sm = cont.querySelector('#mdResMedida'); if (sm) sm.addEventListener('change', () => { R.medida = sm.value; miDashResultadosPintar(); });
+}
+/* ===== fin 06.78 ===== */
 
 /* ============================================================
    VENTAS  +  CONCILIACIÓN — todo en UNA sola tabla horizontal
@@ -29435,7 +29580,7 @@ function busquedaPintar(cargandoServidor) {
 // El respaldo anterior por negocio (Excel/JSON) cubre solo 14 de estas tablas; este las cubre todas.
 // ============================================================================================================
 // Versión de la app: se muestra al final de Configuración y va también en index.html como app.js?v=… para que los navegadores (sobre todo el iPhone) bajen la copia nueva en cada entrega.
-const APP_VERSION = '2026-11-06.77';
+const APP_VERSION = '2026-11-06.78';
 // ===== Direcciones propias por pantalla (2026-11-05.3) ============================================================
 // /negocio/pantalla[/subvista][?mes=AAAA-MM]. La dirección se CONSTRUYE del estado de la app y el estado se RESTAURA de la dirección:
 // por eso Regresar/Adelante, recargar y abrir un enlace funcionan sin tocar cada pantalla. Solo se activa en la raíz del sitio.
