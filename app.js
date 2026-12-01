@@ -1659,7 +1659,7 @@ function setupNav() {
   // Al entrar no cargamos el Dashboard consolidado automáticamente (es lo más lento,
   // calcula todos los negocios) — abrimos la última sección que usaste, o Ventas por default.
   const guardada = localStorage.getItem('finanzas_ultima_seccion');
-  const seccionInicial = (guardada && SECTION_META[guardada]) ? guardada : 'ventas';
+  const seccionInicial = STATE.esAdministrador ? 'dashboard' : ((guardada && SECTION_META[guardada]) ? guardada : 'ventas');   // 06.77: el administrador siempre arranca en Mi Dashboard
   STATE.currentSection = seccionInicial;
   marcarNavActivo(seccionInicial);
   document.querySelectorAll('.section').forEach(s => s.classList.remove('active'));
@@ -1699,7 +1699,8 @@ function updateTopbar() {
     : meta.sub;
   document.getElementById('monthPicker').style.display = meta.showMonth ? 'block' : 'none';
   { const vm = document.getElementById('volverMiDash'); if (vm) vm.style.display = (STATE.esAdministrador && STATE.currentSection !== 'dashboard') ? 'inline-flex' : 'none'; }   // 06.76
-  if (meta.needsBiz) { try { localStorage.setItem('finanzas_ultima_seccion_negocio', STATE.currentSection); } catch (_) { /* sin almacenamiento */ } }   // 06.76: a dónde regresar al entrar desde Mi Dashboard
+  document.body.classList.toggle('md-escritorio', !!(STATE.esAdministrador && STATE.currentSection === 'dashboard'));   // 06.77: Mi Dashboard es un escritorio aparte (sin menú ni selector de negocio)
+  if (meta.needsBiz) { try { localStorage.setItem('finanzas_ultima_seccion_negocio', STATE.currentSection); if (b) localStorage.setItem('finanzas_ultima_seccion_negocio_' + b.id, STATE.currentSection); } catch (_) { /* sin almacenamiento */ } }   // 06.76: a dónde regresar al entrar desde Mi Dashboard
   if (typeof ayudaRefrescarSiAbierta === 'function') ayudaRefrescarSiAbierta();
 
   const printBtn = document.getElementById('printBtn');
@@ -3113,7 +3114,7 @@ async function miDashEntrar(bizId, seccion) {
   try { localStorage.setItem('finanzas_ultimo_negocio', bizId); } catch (_) { /* sin almacenamiento */ }
   renderBizSelect();
   let sec = seccion;
-  if (!sec) { try { sec = localStorage.getItem('finanzas_ultima_seccion_negocio'); } catch (_) { sec = null; } }
+  if (!sec) { try { sec = localStorage.getItem('finanzas_ultima_seccion_negocio_' + bizId) || localStorage.getItem('finanzas_ultima_seccion_negocio'); } catch (_) { sec = null; } }   // 06.77: donde ese negocio se quedó
   if (!sec || !SECTION_META[sec] || !SECTION_META[sec].needsBiz) sec = 'ventas';
   if (esNegocioFinanciero(b) && SECCIONES_SOLO_FISCAL.includes(sec)) sec = 'ventas';
   await irASeccion(sec);
@@ -3139,15 +3140,25 @@ async function miDashReportesPintar() {
   const fila = (r) => `<label class="rep-fila"><input type="checkbox" data-md-k="${r.k}" ${S.sel[r.k] ? 'checked' : ''}><span class="rep-nm"><b>${escHtml(r.t)}</b><small>${escHtml(r.d)}</small></span>
       ${r.modo === 'mes' ? `<select data-md-mes="${r.k}" aria-label="Mes de cierre">${opcionesMes(r.k)}</select>` : r.modo === 'cuenta' ? `<span class="rep-tag">${r.k === 'auxiliares' ? 'Todas las cuentas' : (r.k === 'bancos' ? 'Todas las cuentas' : 'Todas las cajas')}</span>` : `<span class="rep-tag">${escHtml(valido ? repPeriodoTxt(S) : '—')}</span>`}</label>`;
   cont.innerHTML = `
-    <div class="rep-periodo" style="margin-bottom:12px;"><div class="field" style="min-width:220px;"><label>Negocio</label><select id="mdRepBiz">${activos.map(x => `<option value="${escAttr(x.id)}" ${x.id === b.id ? 'selected' : ''}>${escHtml(x.name)}</option>`).join('')}</select></div></div>
-    <div class="rep-atajos"><button class="btn btn-ghost btn-sm" data-md-atajo="este">Este mes</button><button class="btn btn-ghost btn-sm" data-md-atajo="anterior">Mes anterior</button><button class="btn btn-ghost btn-sm" data-md-atajo="trimestre">Este trimestre</button><button class="btn btn-ghost btn-sm" data-md-atajo="anio">Este año</button><button class="btn btn-ghost btn-sm" data-md-atajo="anioant">Año anterior</button></div>
-    <div class="rep-periodo"><div class="field"><label>Desde (mes)</label><input type="month" id="mdRepDesde" value="${escAttr(S.desde)}"></div><div class="field"><label>Hasta (mes)</label><input type="month" id="mdRepHasta" value="${escAttr(S.hasta)}"></div></div>
-    ${valido ? '' : '<div class="rep-aviso">«Desde» no puede ser posterior a «Hasta».</div>'}
-    <div class="rep-lista" style="margin-top:12px;">${REPORTES_CATALOGO.map(fila).join('')}</div>
-    <div class="rep-paquetes"><span class="hint">Atajos:</span><a href="#" data-md-todos="1">Marcar todos</a> · <a href="#" data-md-todos="0">Quitar todos</a><button class="btn btn-ghost btn-sm" data-md-paq="cierre">Paquete de cierre</button><button class="btn btn-ghost btn-sm" data-md-paq="contador">Paquete para el contador</button></div>
-    <div class="rep-acciones" style="margin-top:14px;"><div class="rep-resumen">${nSel} ${nSel === 1 ? 'reporte seleccionado' : 'reportes seleccionados'}${valido ? ' · ' + escHtml(repPeriodoTxt(S)) : ''} · <b>${escHtml(b.name)}</b></div>
-      <button class="btn btn-ghost" id="mdRepVista" ${S.ocupado ? 'disabled' : ''}>Vista previa</button><button class="btn btn-ghost" id="mdRepPdf" ${S.ocupado ? 'disabled' : ''}>Descargar PDF</button><button class="btn btn-gold" id="mdRepExcel" ${S.ocupado ? 'disabled' : ''}>Descargar Excel</button></div>
-    <div id="mdRepEstado" class="hint" style="margin:6px 2px 0;"></div>`;
+    <div class="card" id="mdRepCard">
+      <div class="card-head"><h3>Reportes — ${escHtml(b.name)}</h3><span class="hint">De un negocio a la vez, sin entrar a él. Mismos reportes y mismas cifras que la pantalla Reportes.</span></div>
+      <div class="rep-periodo" style="margin-bottom:12px;"><div class="field" style="min-width:240px;"><label>Negocio</label><select id="mdRepBiz">${activos.map(x => `<option value="${escAttr(x.id)}" ${x.id === b.id ? 'selected' : ''}>${escHtml(x.name)}</option>`).join('')}</select></div></div>
+      <div class="rep-atajos"><button class="btn btn-ghost btn-sm" data-md-atajo="este">Este mes</button><button class="btn btn-ghost btn-sm" data-md-atajo="anterior">Mes anterior</button><button class="btn btn-ghost btn-sm" data-md-atajo="trimestre">Este trimestre</button><button class="btn btn-ghost btn-sm" data-md-atajo="anio">Este año</button><button class="btn btn-ghost btn-sm" data-md-atajo="anioant">Año anterior</button></div>
+      <div class="rep-periodo"><div class="field"><label>Desde (mes)</label><input type="month" id="mdRepDesde" value="${escAttr(S.desde)}"></div><div class="field"><label>Hasta (mes)</label><input type="month" id="mdRepHasta" value="${escAttr(S.hasta)}"></div></div>
+      ${valido ? '' : '<div class="rep-aviso">«Desde» no puede ser posterior a «Hasta».</div>'}
+    </div>
+    <div class="card">
+      <div class="card-head"><h3>Qué reportes incluir</h3><span class="hint"><a href="#" data-md-todos="1">Marcar todos</a> · <a href="#" data-md-todos="0">Quitar todos</a></span></div>
+      <div class="rep-lista">${REPORTES_CATALOGO.map(fila).join('')}</div>
+      <div class="rep-paquetes"><span class="hint">Atajos:</span><button class="btn btn-ghost btn-sm" data-md-paq="cierre">Paquete de cierre</button><button class="btn btn-ghost btn-sm" data-md-paq="contador">Paquete para el contador</button></div>
+    </div>
+    <div class="card rep-acciones">
+      <div class="rep-resumen">${nSel} ${nSel === 1 ? 'reporte seleccionado' : 'reportes seleccionados'}${valido ? ' · ' + escHtml(repPeriodoTxt(S)) : ''}</div>
+      <button class="btn btn-ghost" id="mdRepVista" ${S.ocupado ? 'disabled' : ''}>Vista previa</button>
+      <button class="btn btn-ghost" id="mdRepPdf" ${S.ocupado ? 'disabled' : ''}>Descargar PDF</button>
+      <button class="btn btn-gold" id="mdRepExcel" ${S.ocupado ? 'disabled' : ''}>Descargar Excel</button>
+    </div>
+    <div id="mdRepEstado" class="hint" style="margin:4px 2px 12px;"></div>`;
   const cambio = () => { reportesLimpiarCaptura(); miDashReportesPintar(); };
   cont.querySelector('#mdRepBiz').addEventListener('change', (e) => { MIDASH.repBiz = e.target.value; miDashReportesPintar(); });
   cont.querySelectorAll('[data-md-atajo]').forEach(x => x.addEventListener('click', () => { const a = repAtajo(x.dataset.mdAtajo); if (a) { S.desde = a.desde; S.hasta = a.hasta; S.mesBalanza = ''; S.mesBalance = ''; cambio(); } }));
@@ -3211,7 +3222,7 @@ async function renderMiDashboard() {
                 <td data-md-rev="${escAttr(r.biz.id)}">${miDashRevHtml(r.biz.id)}</td>
                 <td data-md-resp="${escAttr(r.biz.id)}" style="white-space:nowrap;"><span class="md-resp-txt">${miDashRespCorto(r.biz.id)}</span> <button class="btn btn-ghost btn-sm" data-md-zip="${escAttr(r.biz.id)}" title="Descargar el respaldo completo (ZIP) de este negocio">ZIP</button></td>
                 <td style="white-space:nowrap;"><button class="btn btn-gold btn-sm" data-md-abrir-btn="${escAttr(r.biz.id)}">Abrir</button>
-                  <select data-md-ir="${escAttr(r.biz.id)}" aria-label="Ir directo a una sección de ${escAttr(r.biz.name)}" style="width:92px;max-width:92px;font-size:12px;padding:4px 4px;margin-left:4px;">${irOpciones.map(([v, t]) => `<option value="${v}">${t}</option>`).join('')}</select></td>
+                  <select class="md-ir" data-md-ir="${escAttr(r.biz.id)}" aria-label="Ir directo a una sección de ${escAttr(r.biz.name)}">${irOpciones.map(([v, t]) => `<option value="${v}">${t}</option>`).join('')}</select></td>
               </tr>`).join('')}
             <tr class="total-row">
               <td>TOTAL</td><td class="num">${fmt(totVentas)}</td><td class="num">${fmt(totEfectivo + totBancos)}</td><td class="num">${fmt(totProv)}</td><td class="num">${fmt(totNeta)}</td><td></td><td></td><td></td>
@@ -3233,10 +3244,7 @@ async function renderMiDashboard() {
       </div>
     </div>
 
-    <div class="card">
-      <div class="card-head"><h3>Reportes</h3><span class="hint">De un negocio a la vez, sin entrar a él. Mismos reportes y mismas cifras que la pantalla Reportes.</span></div>
-      <div id="mdReportes" style="padding:4px 14px 14px;"><div class="empty">Cargando…</div></div>
-    </div>
+    <div id="mdReportes"><div class="card"><div class="empty">Cargando…</div></div></div>
 
     <div class="card">
       <div class="card-head"><h3>Respaldo</h3><span class="hint">El general trae todos los negocios; el de cada negocio está en la tabla («ZIP»)</span></div>
@@ -29427,7 +29435,7 @@ function busquedaPintar(cargandoServidor) {
 // El respaldo anterior por negocio (Excel/JSON) cubre solo 14 de estas tablas; este las cubre todas.
 // ============================================================================================================
 // Versión de la app: se muestra al final de Configuración y va también en index.html como app.js?v=… para que los navegadores (sobre todo el iPhone) bajen la copia nueva en cada entrega.
-const APP_VERSION = '2026-11-06.76';
+const APP_VERSION = '2026-11-06.77';
 // ===== Direcciones propias por pantalla (2026-11-05.3) ============================================================
 // /negocio/pantalla[/subvista][?mes=AAAA-MM]. La dirección se CONSTRUYE del estado de la app y el estado se RESTAURA de la dirección:
 // por eso Regresar/Adelante, recargar y abrir un enlace funcionan sin tocar cada pantalla. Solo se activa en la raíz del sitio.
