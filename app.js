@@ -16037,6 +16037,46 @@ async function miembrosGastoGrupo(table, row) {
   if (error) return [row];
   return data && data.length ? data : [row];
 }
+// 06.72 — En las listas, un gasto con varios conceptos se ve como UN renglón (total) con sus conceptos desplegables. Solo es presentación:
+// en la base de datos siguen siendo un movimiento por concepto, y los totales/saldo se calculan con los movimientos reales.
+function agruparGastosLedger(ledger) {
+  const porGrupo = new Map();
+  (ledger || []).forEach(m => { if (!m.auto && m.gasto_grupo_id) { const g = porGrupo.get(m.gasto_grupo_id) || []; g.push(m); porGrupo.set(m.gasto_grupo_id, g); } });
+  const vistos = new Set(), salida = [];
+  (ledger || []).forEach(m => {
+    const miembros = (!m.auto && m.gasto_grupo_id) ? porGrupo.get(m.gasto_grupo_id) : null;
+    if (!miembros || miembros.length < 2) { salida.push(m); return; }
+    if (vistos.has(m.gasto_grupo_id)) return;
+    vistos.add(m.gasto_grupo_id);
+    const total = Math.round(miembros.reduce((s, x) => s + (Number(x.cargos) || 0), 0) * 100) / 100;
+    salida.push({ ...miembros[0], cargos: total, gasto_detalle: null, conciliado: miembros.every(x => x.conciliado), subcuenta_id: null, _grupoMiembros: miembros });
+  });
+  return salida;
+}
+const celdaConceptoGrupo = (m, texto) => m._grupoMiembros
+  ? `<button type="button" class="mov-grupo-toggle" data-grupo="${escAttr(m.gasto_grupo_id)}" title="Ver los conceptos de este gasto" style="border:none;background:none;cursor:pointer;color:var(--navy-1);font-weight:600;padding:0;font-size:inherit;text-align:left;"><span class="mov-grupo-flecha">▸</span> ${escHtml(m.concepto || m.descripcion || 'Gasto')} · ${m._grupoMiembros.length} conceptos</button>`
+  : textoLedger(texto);
+function subFilasGrupoHtml(m, subcuentas, mayores, conConc) {
+  if (!m._grupoMiembros) return '';
+  const nombreSub = (id) => { const s = (subcuentas || []).find(x => x.id === id); return s ? s.nombre : 'Sin subcuenta'; };
+  return m._grupoMiembros.map(x => `<tr class="mov-grupo-det" data-grupo="${escAttr(m.gasto_grupo_id)}" style="background:#f6f8fc;color:var(--muted);">
+      <td data-rol="principal"></td><td data-rol="importe" class="ledger-movimiento-resumen"></td><td class="ledger-input-detalle"></td><td data-rol="secundario"></td><td data-rol="estado" class="ledger-saldo-movil"></td>
+      <td class="ledger-input-detalle" style="padding-left:18px;font-size:12px;">↳ ${escHtml(nombreSub(x.subcuenta_id))}${x.gasto_detalle ? ' — ' + escHtml(x.gasto_detalle) : ''}</td>
+      <td class="ledger-input-detalle"></td><td class="ledger-input-detalle"></td><td class="num ledger-input-detalle"></td>
+      <td class="num ledger-input-detalle" style="font-size:12px;">${fmtNum(x.cargos)}</td><td class="num ledger-input-detalle"></td>${conConc ? '<td class="ledger-input-detalle"></td>' : ''}<td></td>
+    </tr>`).join('');
+}
+document.addEventListener('click', (e) => {
+  const b = e.target.closest && e.target.closest('.mov-grupo-toggle'); if (!b) return;
+  const g = b.dataset.grupo; const tabla = b.closest('table'); if (!tabla) return;
+  const filas = Array.from(tabla.querySelectorAll('.mov-grupo-det')).filter(r => r.dataset.grupo === g);
+  const abrir = !(filas[0] && filas[0].classList.contains('abierto'));
+  filas.forEach(r => r.classList.toggle('abierto', abrir));
+  const f = b.querySelector('.mov-grupo-flecha'); if (f) f.textContent = abrir ? '▾' : '▸';
+});
+// Al imprimir (Ctrl+P, botón Imprimir o PDF del celular) los conceptos salen SIEMPRE desplegados.
+window.addEventListener('beforeprint', () => document.body.classList.add('grupos-todos'));
+window.addEventListener('afterprint', () => document.body.classList.remove('grupos-todos'));
 // Mensajes claros para lo que ahora rechaza la base de datos
 // Texto claro de un traspaso de dos movimientos (confirmaciones de borrado y de cambio de clasificación): «la salida de $X (fecha) y el depósito de $Y (fecha)».
 function descripcionTraspasoDosMovs(filaA, filaB) {
@@ -19163,7 +19203,7 @@ async function renderMonedaLedger(moneda, businessId, conceptosEfectivo) {
   const mapaTraspasos = await estadoTraspasosDeFilas(ledger.filter(r => !r.auto));
   const conteoAdjuntosEfvo = await contarAdjuntosPorRegistro('fz_efectivo_mov', ledger.filter(r => !r.auto).map(r => r.id));
   const facturaDe = await prepararFacturasLedger(ledger); // folio de la factura de cada renglón (solo presentación)
-  const rowsHtml = ledger.map(r => {
+  const rowsHtml = agruparGastosLedger(ledger).map(r => {
     saldo += (Number(r.depositos) || 0) - (Number(r.cargos) || 0);
     // Resumen visual — SOLO para el ledger compacto móvil. Usa exactamente el mismo dato que ya
     // existe en Depósitos/Cargos (nunca recalcula): elige cuál de los dos mostrar con su signo.
@@ -19194,10 +19234,10 @@ async function renderMonedaLedger(moneda, businessId, conceptosEfectivo) {
     return `<tr${estiloFila}>
       <td data-rol="principal">${fechaCorta(r.fecha)}</td>
       <td data-rol="importe" class="ledger-movimiento-resumen" style="font-weight:600;">${resumenMovil}</td>
-      <td class="ledger-input-detalle">${escHtml(tipoPolizaDerivado(r))}${marcaTraspasoHtml(infoTraspaso, r)}${folioOperacionHtml(r)}${marcaGastoGrupoHtml(r)}</td>
+      <td class="ledger-input-detalle">${escHtml(tipoPolizaDerivado(r))}${marcaTraspasoHtml(infoTraspaso, r)}${folioOperacionHtml(r)}${r._grupoMiembros ? '' : marcaGastoGrupoHtml(r)}</td>
       <td data-rol="secundario">${celdaTerceroLedger(r, r.proveedor, false)}</td>
       <td data-rol="estado" class="ledger-saldo-movil"><span class="ledger-saldo-label">Saldo</span> ${fmtNum(saldo)}</td>
-      <td data-rol="meta" class="ledger-input-detalle">${textoLedger((r.descripcion || '') + (r.gasto_detalle ? ' — ' + r.gasto_detalle : ''))}</td>
+      <td data-rol="meta" class="ledger-input-detalle">${celdaConceptoGrupo(r, (r.descripcion || '') + (r.gasto_detalle ? ' — ' + r.gasto_detalle : ''))}</td>
       <td class="ledger-input-detalle">${textoLedger(facturaDe(r, false))}</td>
       <td class="ledger-input-detalle"><span class="mf-badge-moneda">${escHtml(moneda.nombre)}</span></td>
       <td class="num ledger-input-detalle">${fmtNum(r.depositos)}</td>
@@ -19210,7 +19250,7 @@ async function renderMonedaLedger(moneda, businessId, conceptosEfectivo) {
           <button class="mov-del" data-id="${r.id}" style="display:block;width:100%;text-align:left;padding:9px 14px;border:none;background:none;cursor:pointer;font-size:13px;color:var(--red);border-top:1px solid var(--line);">Eliminar</button>
         </div>
       </td>
-    </tr>`;
+    </tr>`+subFilasGrupoHtml(r, subcuentas, mayores, false);
   }).join('');
 
   const totalCargosMes = ledger.reduce((s,r)=>s+(Number(r.cargos)||0),0);
@@ -19578,7 +19618,7 @@ async function renderBancoLedger(cuentaId, businessId, conceptosTarjetas) {
   // Referencia legible — reutiliza SIEMPRE dato ya guardado (referencia > concepto > descripción),
   // nunca inventa texto nuevo.
   const facturaDe = await prepararFacturasLedger(ledger); // folio de la factura de cada renglón (solo presentación)
-  const rowsHtml = ledger.map(m => {
+  const rowsHtml = agruparGastosLedger(ledger).map(m => {
     saldo += (Number(m.depositos)||0) - (Number(m.cargos)||0);
     // Resumen visual — SOLO para el ledger compacto móvil. Usa exactamente el mismo dato que ya
     // existe en Depósitos/Cargos (nunca recalcula): elige cuál de los dos mostrar con su signo.
@@ -19611,10 +19651,10 @@ async function renderBancoLedger(cuentaId, businessId, conceptosTarjetas) {
     return `<tr${estiloFila}>
       <td data-rol="principal">${fechaCorta(m.fecha)}${conciliadoIcono}</td>
       <td data-rol="importe" class="ledger-movimiento-resumen" style="font-weight:600;">${resumenMovil}</td>
-      <td class="ledger-input-detalle">${escHtml(tipoPolizaDerivado(m))}${marcaTraspasoHtml(infoTraspaso, m)}${folioOperacionHtml(m)}${marcaGastoGrupoHtml(m)}</td>
+      <td class="ledger-input-detalle">${escHtml(tipoPolizaDerivado(m))}${marcaTraspasoHtml(infoTraspaso, m)}${folioOperacionHtml(m)}${m._grupoMiembros ? '' : marcaGastoGrupoHtml(m)}</td>
       <td data-rol="secundario">${celdaTerceroLedger(m, m.proveedor, false)}</td>
       <td data-rol="estado" class="ledger-saldo-movil"><span class="ledger-saldo-label">Saldo</span> ${escHtml(pfxBanco)} ${fmt(saldo)}</td>
-      <td class="ledger-input-detalle">${textoLedger((m.concepto || m.descripcion || '') + (m.gasto_detalle ? ' — ' + m.gasto_detalle : ''))}</td>
+      <td class="ledger-input-detalle">${celdaConceptoGrupo(m, (m.concepto || m.descripcion || '') + (m.gasto_detalle ? ' — ' + m.gasto_detalle : ''))}</td>
       <td class="ledger-input-detalle">${textoLedger(facturaDe(m, true))}</td>
       <td class="ledger-input-detalle"><span class="mf-badge-moneda">${escHtml(monedaCuentaBanco)}</span></td>
       <td class="num ledger-input-detalle">${fmtNum(m.depositos)}</td>
@@ -19628,7 +19668,7 @@ async function renderBancoLedger(cuentaId, businessId, conceptosTarjetas) {
           <button class="mov-del" data-id="${m.id}" style="display:block;width:100%;text-align:left;padding:9px 14px;border:none;background:none;cursor:pointer;font-size:13px;color:var(--red);border-top:1px solid var(--line);">Eliminar</button>
         </div>
       </td>
-    </tr>`;
+    </tr>`+subFilasGrupoHtml(m, subcuentas, mayores, true);
   }).join('');
 
   const totalDepositosMes = ledger.reduce((s,m)=>s+(Number(m.depositos)||0),0);
@@ -21182,11 +21222,11 @@ async function abrirModalConciliacion(cuentaId, businessId, onDone) {
     const yaConciliados = movimientos.filter(m => m.conciliado);
 
     const box = document.getElementById('concLista');
-    box.innerHTML = pendientes.length ? pendientes.map(m => `
+    box.innerHTML = pendientes.length ? agruparGastosLedger(pendientes).map(m => `
       <tr>
-        <td><input type="checkbox" class="conc-check" data-id="${m.id}" data-monto="${(Number(m.depositos)||0)-(Number(m.cargos)||0)}"></td>
+        <td><input type="checkbox" class="conc-check" data-id="${m._grupoMiembros ? m._grupoMiembros.map(x => x.id).join(',') : m.id}" data-monto="${(Number(m.depositos)||0)-(Number(m.cargos)||0)}"></td>
         <td>${fechaCorta(m.fecha)}</td>
-        <td>${m.proveedor ? escHtml(m.proveedor) + ' — ' : ''}${escHtml(m.descripcion || '')}</td>
+        <td>${m.proveedor ? escHtml(m.proveedor) + ' — ' : ''}${escHtml(m.descripcion || '')}${m._grupoMiembros ? ` <span style="color:var(--muted);font-size:11.5px;">(${m._grupoMiembros.length} conceptos)</span>` : ''}</td>
         <td class="num">${fmtNum(m.depositos)}</td>
         <td class="num">${fmtNum(m.cargos)}</td>
       </tr>`).join('') : `<tr><td colspan="5" class="empty">No hay movimientos pendientes de conciliar hasta esta fecha.</td></tr>`;
@@ -21216,7 +21256,7 @@ async function abrirModalConciliacion(cuentaId, businessId, onDone) {
     document.getElementById('concSaldoBanco').oninput = actualizarResumen;
 
     document.getElementById('cerrarConciliacionBtn').onclick = async () => {
-      const idsMarcados = Array.from(box.querySelectorAll('.conc-check:checked')).map(c => c.dataset.id);
+      const idsMarcados = Array.from(box.querySelectorAll('.conc-check:checked')).flatMap(c => String(c.dataset.id).split(','));
       if (!idsMarcados.length) { toast('Marca al menos un movimiento que ya aparezca en el banco.', 'error'); return; }
       const saldoBanco = leerMonto(document.getElementById('concSaldoBanco').value) || 0;
       const totalMarcadoAhora = Array.from(box.querySelectorAll('.conc-check:checked')).reduce((s,c) => s + (Number(c.dataset.monto)||0), 0);
@@ -29161,7 +29201,7 @@ function busquedaPintar(cargandoServidor) {
 // El respaldo anterior por negocio (Excel/JSON) cubre solo 14 de estas tablas; este las cubre todas.
 // ============================================================================================================
 // Versión de la app: se muestra al final de Configuración y va también en index.html como app.js?v=… para que los navegadores (sobre todo el iPhone) bajen la copia nueva en cada entrega.
-const APP_VERSION = '2026-11-06.71';
+const APP_VERSION = '2026-11-06.72';
 // ===== Direcciones propias por pantalla (2026-11-05.3) ============================================================
 // /negocio/pantalla[/subvista][?mes=AAAA-MM]. La dirección se CONSTRUYE del estado de la app y el estado se RESTAURA de la dirección:
 // por eso Regresar/Adelante, recargar y abrir un enlace funcionan sin tocar cada pantalla. Solo se activa en la raíz del sitio.
@@ -29602,7 +29642,11 @@ function pdfLimpiaTexto(t) { // las fuentes estándar del PDF solo traen Latin-1
   return String(t == null ? '' : t).replace(/[\u2713\u2714\u2705]/g, '').replace(/[\u2715\u2716\u2717\u2718]/g, 'x').replace(/\u2192/g, '->').replace(/\u2264/g, '<=').replace(/\u2265/g, '>=')
     .replace(/[^\x20-\x7e\u00a0-\u00ff\u2013\u2014\u2018\u2019\u201c\u201d\u2022\u2026\u20ac]/g, ' ').replace(/\s+/g, ' ').trim();
 }
-function pdfDePantalla(seccion, { titulo, subtitulo, orientacion, doc: docExistente }) {
+function pdfDePantalla(seccion, opciones) {
+  document.body.classList.add('grupos-todos'); // 06.72: los conceptos de un gasto agrupado salen desplegados
+  try { return pdfDePantallaInterno(seccion, opciones); } finally { document.body.classList.remove('grupos-todos'); }
+}
+function pdfDePantallaInterno(seccion, { titulo, subtitulo, orientacion, doc: docExistente }) {
   const jsPDFlib = window.jspdf && window.jspdf.jsPDF; if (!jsPDFlib) throw new Error('Falta la librería de PDF.'); if (!seccion) throw new Error('No hay una pantalla que convertir.');
   const orient = orientacion === 'portrait' ? 'portrait' : 'landscape', esPL = seccion.id === 'sec-pl';
   const { doc, margin, y: y0 } = iniciarPdfConEncabezado(biz(), pdfLimpiaTexto(subtitulo), { orientation: orient, doc: docExistente });

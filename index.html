@@ -623,15 +623,15 @@ input.cell:focus,select.cell:focus{outline:none;border-color:var(--navy-3);backg
 /* ===== Ventana «Movimiento» (Bancos/Efectivo) — tarjetas, dos columnas y Resumen (2026-11-05.2). Todo con #movWorkspace: Pólizas y Proveedores no cambian ===== */
 #movWorkspace .mov-cap-grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:22px;align-items:stretch;min-height:100%;}
 #movWorkspace .mov-col-izq,#movWorkspace .mov-col-der{display:flex;flex-direction:column;gap:16px;min-width:0;}
-#movWorkspace .mov-card{box-sizing:border-box;border:1px solid var(--line);border-radius:14px;padding:20px 22px;background:#fff;}
+#movWorkspace .mov-card{box-sizing:border-box;border:1px solid var(--line);border-radius:14px;padding:14px 18px;background:#fff;}
 #movWorkspace .mov-col-der .mov-card{flex:1 1 auto;}
 #movWorkspace .mov-card-soporte{flex:1 1 auto;display:flex;flex-direction:column;}
-#movWorkspace .mov-card-titulo{margin:0 0 14px;font-size:11.5px;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:var(--muted);}
+#movWorkspace .mov-card-titulo{margin:0 0 10px;font-size:11.5px;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:var(--muted);}
 #movWorkspace .mov-card .field{margin-bottom:0;}
-#movWorkspace .mov-datos-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:14px;}
-#movWorkspace .mov-datos-grid>.field{grid-column:span 2;}
+#movWorkspace .mov-datos-grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:10px 12px;}
+#movWorkspace .mov-datos-grid>.field{grid-column:span 3;margin-bottom:0;}
 #movWorkspace .mov-datos-grid>#movDescField{grid-column:1/-1;}
-#movWorkspace .mov-datos-grid:has(#movReferenciaWrap:not([style*="none"])):has(#movConceptoWrap:not([style*="none"]))>#movDescField{grid-column:span 4;}
+#movWorkspace .mov-datos-grid:has(#movReferenciaWrap:not([style*="none"])):has(#movConceptoWrap:not([style*="none"]))>#movDescField{grid-column:span 6;}
 #movWorkspace .mov-imp-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;}
 #movWorkspace #movCargos,#movWorkspace #movDepositos{height:42px;font-size:17px;font-weight:700;text-align:right;}
 #movWorkspace #movCargos.mov-imp-cero,#movWorkspace #movDepositos.mov-imp-cero{background:#f3f5f9;color:var(--muted);font-weight:600;}
@@ -1623,6 +1623,9 @@ input.tc-bloqueado{background:var(--bg,#f4f5f8);color:var(--muted);cursor:not-al
 .info-tip:hover,.info-tip:focus{color:var(--navy-1);border-color:var(--navy-1);outline:none;}
 .info-tip-texto{display:none;position:absolute;top:calc(100% + 8px);left:0;z-index:80;width:min(380px,82vw);background:var(--navy-1);color:#fff;padding:10px 12px;border-radius:8px;font-size:12px;line-height:1.45;font-weight:400;font-family:inherit;text-align:left;white-space:normal;box-shadow:0 8px 24px rgba(0,0,0,.28);}
 .info-tip:hover .info-tip-texto,.info-tip:focus .info-tip-texto{display:block;}
+/* 06.72 — conceptos desplegables de un gasto agrupado */
+body:not(.grupos-todos) .mov-grupo-det:not(.abierto){display:none;}
+@media print{.mov-grupo-det{display:table-row !important;}.mov-grupo-toggle .mov-grupo-flecha{display:none;}}
 @media print{.info-tip{display:none !important;}}
 /* Notas con «ⓘ» (v2026-10-27.2): el texto original se conserva para la IMPRESIÓN (sale en el papel igual que siempre) y se oculta en pantalla */
 .nota-solo-impresion{display:none;}
@@ -3937,20 +3940,15 @@ Transacciones recurrentes
 </div>
 <div class="mov-col-der">
 <section class="mov-card" id="movCardDatos">
-<h4 class="mov-card-titulo">Datos del movimiento</h4>
+<h4 class="mov-card-titulo">Movimiento</h4>
 <div class="mov-datos-grid">
 <div class="field"><label>Fecha</label><input type="date" id="movFecha"></div>
-<div class="field" id="movReferenciaWrap" style="display:none;"><label>Referencia</label><input type="text" id="movReferencia" placeholder="Opcional"></div>
 <div class="field"><label id="movLabel1">Tercero / Concepto</label><input type="text" id="movCampo1" placeholder="Ej. Distribuidora de Bebidas"></div>
-<div class="field" id="movConceptoWrap" style="display:none;"><label>Concepto</label><input type="text" id="movConcepto" placeholder="Opcional"></div>
-<div class="field" id="movDescField"><label>Descripción</label><input type="text" id="movDescripcion" placeholder="Opcional"></div>
-</div>
-</section>
-<section class="mov-card" id="movCardImportes">
-<h4 class="mov-card-titulo">Importes</h4>
-<div class="mov-imp-grid">
 <div class="field"><label>Cargos (sale)</label><input type="text" inputmode="decimal" class="num-fmt" autocomplete="off" id="movCargos" value="0.00"></div>
 <div class="field"><label>Depósitos (entra)</label><input type="text" inputmode="decimal" class="num-fmt" autocomplete="off" id="movDepositos" value="0.00"></div>
+<div class="field" id="movReferenciaWrap" style="display:none;"><label>Referencia</label><input type="text" id="movReferencia" placeholder="Opcional"></div>
+<div class="field" id="movConceptoWrap" style="display:none;"><label>Concepto</label><input type="text" id="movConcepto" placeholder="Opcional"></div>
+<div class="field" id="movDescField"><label>Descripción</label><input type="text" id="movDescripcion" placeholder="Opcional"></div>
 </div>
 </section>
 <section class="mov-card" id="movCardClasif">
@@ -4133,7 +4131,7 @@ Transacciones recurrentes
 </div>
 
 <script src="/config.js"></script>
-<script src="/app.js?v=2026-11-06.71"></script>
+<script src="/app.js?v=2026-11-06.72"></script>
 <div id="alertasPanel" class="alertas-panel" role="dialog" aria-label="Alertas de la Revisión de consistencia" hidden></div>
 </body>
 </html>
