@@ -965,6 +965,7 @@ async function boot() {
   const rolEl = document.getElementById('sidebarUserRole');
   rolEl.textContent = STATE.esAdministrador ? 'Administrador' : '';
   rolEl.style.display = STATE.esAdministrador ? '' : 'none';
+  { const nl = document.getElementById('navDashLabel'); if (nl) nl.textContent = STATE.esAdministrador ? 'Mi Dashboard' : 'Dashboard'; const vm = document.getElementById('volverMiDash'); if (vm) vm.onclick = () => irASeccion('dashboard'); }   // 06.76
   document.getElementById('monthPicker').value = STATE.currentMonth;
 
   await loadBusinesses();
@@ -1687,7 +1688,7 @@ function updateTopbar() {
   }
   const b = biz();
   const esVentasFiscal = STATE.currentSection === 'ventas' && b?.modo === 'fiscal_contable';
-  const tituloBase = esVentasFiscal ? 'Auditoría de Ventas' : meta.title;
+  const tituloBase = esVentasFiscal ? 'Auditoría de Ventas' : ((STATE.currentSection === 'dashboard' && STATE.esAdministrador) ? 'Mi Dashboard' : meta.title);
   const titulo = tituloBase + (meta.needsBiz && b ? ' — ' + b.name : '');
   document.getElementById('pageTitle').textContent = titulo;
   const navVentasLabel = document.getElementById('navVentasLabel');
@@ -1697,6 +1698,8 @@ function updateTopbar() {
     ? (STATE.esAdministrador ? 'Vista consolidada de todos los negocios' : (STATE.businesses.length > 1 ? 'Vista consolidada de tus negocios' : 'Tu negocio'))
     : meta.sub;
   document.getElementById('monthPicker').style.display = meta.showMonth ? 'block' : 'none';
+  { const vm = document.getElementById('volverMiDash'); if (vm) vm.style.display = (STATE.esAdministrador && STATE.currentSection !== 'dashboard') ? 'inline-flex' : 'none'; }   // 06.76
+  if (meta.needsBiz) { try { localStorage.setItem('finanzas_ultima_seccion_negocio', STATE.currentSection); } catch (_) { /* sin almacenamiento */ } }   // 06.76: a dónde regresar al entrar desde Mi Dashboard
   if (typeof ayudaRefrescarSiAbierta === 'function') ayudaRefrescarSiAbierta();
 
   const printBtn = document.getElementById('printBtn');
@@ -1819,6 +1822,7 @@ function programarAjusteCajasTabla() {
 // ===== 06.35 — Reportes: un solo lugar para pedir varios reportes de un periodo (vista previa · Excel · PDF) =====
 // SOLO consulta y presentación: cada reporte sale del MISMO cálculo de su pantalla (Estado de Resultados, Balanza y Balance se piden a su propia pantalla y se copia lo que muestra; Pólizas, Auxiliares, Bancos y Efectivo leen el mismo libro/ledger). No se guarda nada ni se cambia ningún cálculo.
 let STATE_reportes = null;
+let REP_UI = { estado: 'repEstado', botones: '#repVista,#repPdf,#repExcel' };   // 06.76: Mi Dashboard usa sus propios controles con el mismo generador
 const REPORTES_CATALOGO = [
   { k: 'pl', t: 'Estado de resultados', d: 'Rango completo, con total del periodo', modo: 'rango' },
   { k: 'balanza', t: 'Balanza de comprobación', d: 'Al cierre de un mes del periodo', modo: 'mes' },
@@ -2050,8 +2054,9 @@ async function reportesEjecutar(accion) {
   if (S.ocupado) return;
   if (!(S.desde && S.hasta && S.desde <= S.hasta)) { toast('Revisa el periodo: «Desde» no puede ser posterior a «Hasta».', 'error'); return; }
   if (!REPORTES_CATALOGO.some(r => S.sel[r.k])) { toast('Marca al menos un reporte.', 'error'); return; }
-  const estado = (t) => { const e = document.getElementById('repEstado'); if (e) e.textContent = t; };
-  S.ocupado = true; document.querySelectorAll('#repVista,#repPdf,#repExcel').forEach(x => { x.disabled = true; });
+  const ui = REP_UI;
+  const estado = (t) => { const e = document.getElementById(ui.estado); if (e) e.textContent = t; };
+  S.ocupado = true; document.querySelectorAll(ui.botones).forEach(x => { x.disabled = true; });
   try {
     const build = await reportesConstruirTodo(b, S, estado);
     if (accion === 'vista') reportesAbrirVista(b, S, build);
@@ -2059,7 +2064,7 @@ async function reportesEjecutar(accion) {
     else { estado('Armando el Excel…'); reportesDescargarExcel(b, S, build); }
     estado('');
   } catch (e) { console.error(e); estado(''); toast('No se pudo generar: ' + ((e && e.message) || e), 'error'); }
-  finally { S.ocupado = false; document.querySelectorAll('#repVista,#repPdf,#repExcel').forEach(x => { x.disabled = false; }); }
+  finally { S.ocupado = false; document.querySelectorAll(ui.botones).forEach(x => { x.disabled = false; }); }
 }
 const repNombreArchivo = (b, S, ext) => `Reportes - ${String(b.name).replace(/[\\\/:*?"<>|]/g, ' ')} - ${S.desde === S.hasta ? S.desde : S.desde + ' a ' + S.hasta}.${ext}`;
 const repFmtCelda = (c, v) => (c.num && v !== '' && v !== null && v !== undefined) ? (c.neg ? fmtNeg(v) : fmt(v)) : (c.fecha ? fechaCorta(v) : (v ?? ''));
@@ -2726,7 +2731,7 @@ async function renderCurrentSection() {
   }
   updateTopbar();
   const s = STATE.currentSection;
-  if (s === 'dashboard') return renderDashboard();
+  if (s === 'dashboard') return STATE.esAdministrador ? renderMiDashboard() : renderDashboard();   // 06.76: Mi Dashboard para el administrador
   if (s === 'reportes') return renderReportes();
   if (s === 'ventas') return renderVentas();
   if (s === 'efectivo') return renderEfectivo();
@@ -3060,6 +3065,223 @@ async function renderDashboard() {
     options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'bottom' } } }
   });
 }
+
+/* ============================================================
+   06.76 — MI DASHBOARD (solo administrador)
+   Es el Dashboard consolidado de siempre (mismas cifras, mismo cálculo) con: tabla de negocios desde la que se entra a cada uno,
+   respaldos, reportes de un negocio a la vez y accesos a administración. No toca el motor financiero ni el fiscal.
+   Quien no es administrador sigue viendo el Dashboard de siempre (renderDashboard).
+   ============================================================ */
+const MIDASH = { rev: {}, revOcupado: false, repBiz: null };
+function miDashRespCorto(id) {
+  const e = respaldoNegocioEstado(id);
+  if (!e || !e.fecha) return '<span style="color:var(--red);font-weight:600;" title="No hay un respaldo de este negocio registrado en este navegador.">⚠ Nunca</span>';
+  const d = respaldoDiasDesde(e.fecha), t = d <= 0 ? 'hoy' : (d === 1 ? 'ayer' : `hace ${d} d`), viejo = d >= RESPALDO_AVISO_DIAS;
+  return `<span style="color:var(--${viejo ? 'red' : 'green'});font-weight:600;" title="Último respaldo: ${escAttr(fechaCorta(e.fecha.slice(0, 10)))}">${viejo ? '⚠' : '✓'} ${t}</span>`;
+}
+function miDashRespaldoRefrescar() {
+  const g = document.getElementById('mdRespGeneralEstado'); if (g) g.innerHTML = respaldoEstadoHtml();
+  document.querySelectorAll('[data-md-resp]').forEach(td => { const s = td.querySelector('.md-resp-txt'); if (s) s.innerHTML = miDashRespCorto(td.dataset.mdResp); });
+}
+function miDashRevHtml(id) {
+  const r = MIDASH.rev[id];
+  if (!r) return '<span class="hint">—</span>';
+  if (r.error) return `<span style="color:var(--red);" title="${escAttr(r.error)}">⚠ No se pudo revisar</span>`;
+  if (!r.n) return `<span style="color:var(--green);font-weight:600;" title="${r.total} revisiones, todo en orden">✓ En orden</span>`;
+  return `<a href="#" data-md-irrev="${escAttr(id)}" style="color:var(--red);font-weight:600;" title="Abrir la Revisión de consistencia de este negocio">⚠ ${r.n} por atender</a>`;
+}
+function miDashRevPintar(id) {
+  document.querySelectorAll(`[data-md-rev="${id}"]`).forEach(td => { td.innerHTML = miDashRevHtml(id); const a = td.querySelector('[data-md-irrev]'); if (a) a.addEventListener('click', (e) => { e.preventDefault(); miDashEntrar(id, 'revision'); }); });
+}
+async function miDashRevisarTodos() {
+  if (MIDASH.revOcupado) return; MIDASH.revOcupado = true;
+  const btn = document.getElementById('mdRevisarBtn'), est = document.getElementById('mdRevEstado'); if (btn) btn.disabled = true;
+  const activos = STATE.businesses.filter(b => b.active !== false);
+  try {
+    for (let i = 0; i < activos.length; i++) {
+      const b = activos[i]; const e2 = document.getElementById('mdRevEstado'); if (e2) e2.textContent = `Revisando ${i + 1} de ${activos.length}: ${b.name}…`;
+      try { const revs = await ejecutarRevisionConsistencia(b); MIDASH.rev[b.id] = { n: revs.filter(r => r.error || (r.items && r.items.length)).length, total: revs.length, ts: Date.now() }; }
+      catch (err) { MIDASH.rev[b.id] = { error: (err && err.message) || String(err), ts: Date.now() }; }
+      miDashRevPintar(b.id);
+    }
+  } finally { MIDASH.revOcupado = false; const b2 = document.getElementById('mdRevisarBtn'), e3 = document.getElementById('mdRevEstado'); if (b2) b2.disabled = false; if (e3) e3.textContent = 'Revisado ' + new Date().toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' }) + '. Solo lee: no cambia nada.'; }
+}
+// Entrar a un negocio: lo deja seleccionado (igual que el selector de arriba) y abre la sección pedida, o la última que usaste (si no hay, Ventas).
+async function miDashEntrar(bizId, seccion) {
+  const b = STATE.businesses.find(x => x.id === bizId); if (!b) return;
+  STATE.currentBusinessId = bizId;
+  try { localStorage.setItem('finanzas_ultimo_negocio', bizId); } catch (_) { /* sin almacenamiento */ }
+  renderBizSelect();
+  let sec = seccion;
+  if (!sec) { try { sec = localStorage.getItem('finanzas_ultima_seccion_negocio'); } catch (_) { sec = null; } }
+  if (!sec || !SECTION_META[sec] || !SECTION_META[sec].needsBiz) sec = 'ventas';
+  if (esNegocioFinanciero(b) && SECCIONES_SOLO_FISCAL.includes(sec)) sec = 'ventas';
+  await irASeccion(sec);
+}
+async function miDashReportesCargarBiz(b, S) {
+  try {
+    const [bq, cq] = await Promise.all([sb.from('fz_bancos_cuentas').select('id,nombre,moneda,activo').eq('business_id', b.id).order('nombre'), sb.from('fz_efectivo_monedas').select('id,nombre,activo').eq('business_id', b.id).order('nombre')]);
+    S.bancos = (bq.data || []).filter(x => x.activo !== false); S.cajas = (cq.data || []).filter(x => x.activo !== false);
+  } catch (_) { S.bancos = S.bancos || []; S.cajas = S.cajas || []; }
+}
+async function miDashReportesPintar() {
+  const cont = document.getElementById('mdReportes'); if (!cont) return;
+  const activos = STATE.businesses.filter(b => b.active !== false);
+  if (!MIDASH.repBiz || !activos.find(b => b.id === MIDASH.repBiz)) MIDASH.repBiz = (activos.find(b => b.id === STATE.currentBusinessId) || activos[0] || {}).id;
+  const b = STATE.businesses.find(x => x.id === MIDASH.repBiz);
+  if (!b) { cont.innerHTML = '<div class="empty">No hay negocios activos.</div>'; return; }
+  const S = reportesEstado(b);
+  if (!S.bancos || !S.cajas) await miDashReportesCargarBiz(b, S);
+  if (!document.getElementById('mdReportes')) return;
+  const meses = repMesesEntre(S.desde, S.hasta), valido = S.desde && S.hasta && S.desde <= S.hasta;
+  const nSel = REPORTES_CATALOGO.filter(r => S.sel[r.k]).length;
+  const opcionesMes = (k) => meses.map(m => `<option value="${m}" ${m === repMesElegido(S, k) ? 'selected' : ''}>${escHtml(repEtiquetaMes(m))}</option>`).join('');
+  const fila = (r) => `<label class="rep-fila"><input type="checkbox" data-md-k="${r.k}" ${S.sel[r.k] ? 'checked' : ''}><span class="rep-nm"><b>${escHtml(r.t)}</b><small>${escHtml(r.d)}</small></span>
+      ${r.modo === 'mes' ? `<select data-md-mes="${r.k}" aria-label="Mes de cierre">${opcionesMes(r.k)}</select>` : r.modo === 'cuenta' ? `<span class="rep-tag">${r.k === 'auxiliares' ? 'Todas las cuentas' : (r.k === 'bancos' ? 'Todas las cuentas' : 'Todas las cajas')}</span>` : `<span class="rep-tag">${escHtml(valido ? repPeriodoTxt(S) : '—')}</span>`}</label>`;
+  cont.innerHTML = `
+    <div class="rep-periodo" style="margin-bottom:12px;"><div class="field" style="min-width:220px;"><label>Negocio</label><select id="mdRepBiz">${activos.map(x => `<option value="${escAttr(x.id)}" ${x.id === b.id ? 'selected' : ''}>${escHtml(x.name)}</option>`).join('')}</select></div></div>
+    <div class="rep-atajos"><button class="btn btn-ghost btn-sm" data-md-atajo="este">Este mes</button><button class="btn btn-ghost btn-sm" data-md-atajo="anterior">Mes anterior</button><button class="btn btn-ghost btn-sm" data-md-atajo="trimestre">Este trimestre</button><button class="btn btn-ghost btn-sm" data-md-atajo="anio">Este año</button><button class="btn btn-ghost btn-sm" data-md-atajo="anioant">Año anterior</button></div>
+    <div class="rep-periodo"><div class="field"><label>Desde (mes)</label><input type="month" id="mdRepDesde" value="${escAttr(S.desde)}"></div><div class="field"><label>Hasta (mes)</label><input type="month" id="mdRepHasta" value="${escAttr(S.hasta)}"></div></div>
+    ${valido ? '' : '<div class="rep-aviso">«Desde» no puede ser posterior a «Hasta».</div>'}
+    <div class="rep-lista" style="margin-top:12px;">${REPORTES_CATALOGO.map(fila).join('')}</div>
+    <div class="rep-paquetes"><span class="hint">Atajos:</span><a href="#" data-md-todos="1">Marcar todos</a> · <a href="#" data-md-todos="0">Quitar todos</a><button class="btn btn-ghost btn-sm" data-md-paq="cierre">Paquete de cierre</button><button class="btn btn-ghost btn-sm" data-md-paq="contador">Paquete para el contador</button></div>
+    <div class="rep-acciones" style="margin-top:14px;"><div class="rep-resumen">${nSel} ${nSel === 1 ? 'reporte seleccionado' : 'reportes seleccionados'}${valido ? ' · ' + escHtml(repPeriodoTxt(S)) : ''} · <b>${escHtml(b.name)}</b></div>
+      <button class="btn btn-ghost" id="mdRepVista" ${S.ocupado ? 'disabled' : ''}>Vista previa</button><button class="btn btn-ghost" id="mdRepPdf" ${S.ocupado ? 'disabled' : ''}>Descargar PDF</button><button class="btn btn-gold" id="mdRepExcel" ${S.ocupado ? 'disabled' : ''}>Descargar Excel</button></div>
+    <div id="mdRepEstado" class="hint" style="margin:6px 2px 0;"></div>`;
+  const cambio = () => { reportesLimpiarCaptura(); miDashReportesPintar(); };
+  cont.querySelector('#mdRepBiz').addEventListener('change', (e) => { MIDASH.repBiz = e.target.value; miDashReportesPintar(); });
+  cont.querySelectorAll('[data-md-atajo]').forEach(x => x.addEventListener('click', () => { const a = repAtajo(x.dataset.mdAtajo); if (a) { S.desde = a.desde; S.hasta = a.hasta; S.mesBalanza = ''; S.mesBalance = ''; cambio(); } }));
+  const eD = cont.querySelector('#mdRepDesde'), eH = cont.querySelector('#mdRepHasta');
+  eD.addEventListener('change', () => { if (eD.value) { S.desde = eD.value; S.mesBalanza = ''; S.mesBalance = ''; cambio(); } });
+  eH.addEventListener('change', () => { if (eH.value) { S.hasta = eH.value; S.mesBalanza = ''; S.mesBalance = ''; cambio(); } });
+  cont.querySelectorAll('[data-md-k]').forEach(x => x.addEventListener('change', () => { S.sel[x.dataset.mdK] = x.checked; cambio(); }));
+  cont.querySelectorAll('[data-md-mes]').forEach(x => x.addEventListener('change', () => { if (x.dataset.mdMes === 'balanza') S.mesBalanza = x.value; else S.mesBalance = x.value; reportesLimpiarCaptura(); }));
+  cont.querySelectorAll('[data-md-todos]').forEach(x => x.addEventListener('click', (e) => { e.preventDefault(); REPORTES_CATALOGO.forEach(r => { S.sel[r.k] = x.dataset.mdTodos === '1'; }); cambio(); }));
+  cont.querySelectorAll('[data-md-paq]').forEach(x => x.addEventListener('click', () => { const p = REPORTES_PAQUETES[x.dataset.mdPaq] || []; REPORTES_CATALOGO.forEach(r => { S.sel[r.k] = p.includes(r.k); }); cambio(); }));
+  cont.querySelector('#mdRepVista').addEventListener('click', () => miDashReportesEjecutar('vista'));
+  cont.querySelector('#mdRepPdf').addEventListener('click', () => miDashReportesEjecutar('pdf'));
+  cont.querySelector('#mdRepExcel').addEventListener('click', () => miDashReportesEjecutar('excel'));
+}
+// Usa EL MISMO generador de la pantalla Reportes (mismos reportes, mismas cifras). Solo le «presta» el negocio elegido mientras arma el reporte y lo devuelve al terminar.
+async function miDashReportesEjecutar(accion) {
+  const b = STATE.businesses.find(x => x.id === MIDASH.repBiz); if (!b) return;
+  const prevBiz = STATE.currentBusinessId, prevMes = STATE.currentMonth, prevUi = REP_UI;
+  STATE.currentBusinessId = b.id; REP_UI = { estado: 'mdRepEstado', botones: '#mdRepVista,#mdRepPdf,#mdRepExcel' };
+  try { await reportesEjecutar(accion); }
+  finally { STATE.currentBusinessId = prevBiz; STATE.currentMonth = prevMes; REP_UI = prevUi; }
+}
+
+async function renderMiDashboard() {
+  const el = document.getElementById('sec-dashboard');
+  el.innerHTML = `<div class="empty">Calculando resumen de todos los negocios…</div>`;
+  const activos = STATE.businesses.filter(b => b.active !== false);
+  const rows = await Promise.all(activos.map(async b => {
+    try { const s = await computeBusinessSummary(b.id, STATE.currentMonth); return { biz: b, ...s }; }
+    catch (err) { console.error('Mi Dashboard: no se pudo calcular', b.name, err); return { biz: b, error: true, ventasMes: 0, efectivoTotal: 0, bancosTotal: 0, proveedoresPendientes: 0, posicionNeta: 0 }; }
+  }));
+  if (STATE.currentSection !== 'dashboard') return;   // si te fuiste a otra pantalla mientras calculaba, no se dibuja encima
+  const totVentas = rows.reduce((s, r) => s + r.ventasMes, 0), totEfectivo = rows.reduce((s, r) => s + r.efectivoTotal, 0), totBancos = rows.reduce((s, r) => s + r.bancosTotal, 0);
+  const totProv = rows.reduce((s, r) => s + r.proveedoresPendientes, 0), totNeta = totEfectivo + totBancos - totProv;
+  const grid = (html) => `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:14px;">${html}</div>`;
+  const irOpciones = [['', 'Ir a…'], ['ventas', 'Ventas'], ['efectivo', 'Efectivo'], ['bancos', 'Bancos'], ['proveedores', 'Proveedores'], ['clientes', 'Clientes'], ['balance', 'Balance general'], ['pl', 'Estado de resultados'], ['revision', 'Revisión'], ['reportes', 'Reportes']];
+
+  el.innerHTML = `
+    <div class="kpi-grid kpi-grid-compact">
+      <div class="kpi"><div class="label">Ventas del mes (todos)</div><div class="value num">${fmt(totVentas)}</div></div>
+      <div class="kpi"><div class="label">Efectivo en caja (todos)</div><div class="value num">${fmt(totEfectivo)}</div></div>
+      <div class="kpi"><div class="label">Saldo en bancos (todos)</div><div class="value num">${fmt(totBancos)}</div></div>
+      <div class="kpi"><div class="label">Proveedores pendientes</div><div class="value num red">${fmt(totProv)}</div></div>
+      <div class="kpi"><div class="label">Posición neta consolidada</div><div class="value num ${totNeta >= 0 ? 'green' : 'red'}">${fmt(totNeta)}</div></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3>Negocios</h3><span class="hint">${STATE.currentMonth} · clic en el nombre o en «Abrir» para entrar</span>
+        <span style="margin-left:auto;display:flex;gap:10px;align-items:center;flex-wrap:wrap;"><span class="hint" id="mdRevEstado"></span><button class="btn btn-ghost btn-sm" id="mdRevisarBtn" title="Corre la Revisión de consistencia de cada negocio (solo lee)">Revisar todos</button></span></div>
+      <div class="table-wrap tabla-contable-wrap">
+        <table>
+          <thead><tr><th>Negocio</th><th>Ventas mes</th><th>Efvo. + bancos</th><th>Prov. pendientes</th><th>Posición neta</th><th>Revisión</th><th>Respaldo</th><th></th></tr></thead>
+          <tbody>
+            ${rows.map(r => `
+              <tr data-md-fila="${escAttr(r.biz.id)}">
+                <td><a href="#" data-md-abrir="${escAttr(r.biz.id)}" style="font-weight:700;color:var(--navy-1);text-decoration:none;">${escHtml(r.biz.name)}</a>${r.error ? ' <span title="No se pudo calcular este negocio; revisa la consola." style="color:var(--red);">⚠</span>' : ''}</td>
+                <td class="num">${fmt(r.ventasMes)}</td>
+                <td class="num">${fmt(r.efectivoTotal + r.bancosTotal)}</td>
+                <td class="num" style="color:${r.proveedoresPendientes > 0 ? 'var(--red)' : 'inherit'}">${fmt(r.proveedoresPendientes)}</td>
+                <td class="num" style="font-weight:800;color:${r.posicionNeta >= 0 ? 'var(--green)' : 'var(--red)'}">${fmt(r.posicionNeta)}</td>
+                <td data-md-rev="${escAttr(r.biz.id)}">${miDashRevHtml(r.biz.id)}</td>
+                <td data-md-resp="${escAttr(r.biz.id)}" style="white-space:nowrap;"><span class="md-resp-txt">${miDashRespCorto(r.biz.id)}</span> <button class="btn btn-ghost btn-sm" data-md-zip="${escAttr(r.biz.id)}" title="Descargar el respaldo completo (ZIP) de este negocio">ZIP</button></td>
+                <td style="white-space:nowrap;"><button class="btn btn-gold btn-sm" data-md-abrir-btn="${escAttr(r.biz.id)}">Abrir</button>
+                  <select data-md-ir="${escAttr(r.biz.id)}" aria-label="Ir directo a una sección de ${escAttr(r.biz.name)}" style="width:92px;max-width:92px;font-size:12px;padding:4px 4px;margin-left:4px;">${irOpciones.map(([v, t]) => `<option value="${v}">${t}</option>`).join('')}</select></td>
+              </tr>`).join('')}
+            <tr class="total-row">
+              <td>TOTAL</td><td class="num">${fmt(totVentas)}</td><td class="num">${fmt(totEfectivo + totBancos)}</td><td class="num">${fmt(totProv)}</td><td class="num">${fmt(totNeta)}</td><td></td><td></td><td></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="hint" style="padding:8px 14px 12px;font-size:12px;">«Revisión» no se calcula sola (es pesada): pulsa «Revisar todos». «Respaldo» muestra el último ZIP descargado desde este navegador.</div>
+    </div>
+
+    <div class="grid-2 dash-charts-grid" style="align-items:stretch;">
+      <div class="card">
+        <div class="card-head"><h3>Ventas del mes por negocio</h3><span class="hint">${STATE.currentMonth}</span></div>
+        <div style="height:240px;max-width:100%;"><canvas id="chartVentasNegocio"></canvas></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h3>Composición de liquidez</h3><span class="hint">Efvo. vs. Bancos vs. Prov.</span></div>
+        <div style="max-width:220px;height:200px;margin:0 auto;"><canvas id="chartComposicion"></canvas></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3>Reportes</h3><span class="hint">De un negocio a la vez, sin entrar a él. Mismos reportes y mismas cifras que la pantalla Reportes.</span></div>
+      <div id="mdReportes" style="padding:4px 14px 14px;"><div class="empty">Cargando…</div></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3>Respaldo</h3><span class="hint">El general trae todos los negocios; el de cada negocio está en la tabla («ZIP»)</span></div>
+      <div style="padding:4px 14px 14px;">${grid(tarjetaConfigHtml('mdRespaldo', 'Respaldo general (todos los negocios)', `<span id="mdRespGeneralEstado">${respaldoEstadoHtml()}</span>`) + tarjetaConfigHtml('mdRestaurar', 'Restaurar archivos', 'Vuelve a subir los adjuntos y XML de CFDI de un respaldo completo. No sobrescribe nada y comprueba que no falte ninguno.'))}</div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3>Administración y análisis</h3><span class="hint">Los mismos accesos de Configuración, a un clic</span></div>
+      <div style="padding:4px 14px 14px;">${grid(
+        tarjetaConfigHtml('mdNegocios', 'Negocios (todos)', 'Alta, edición y respaldo de cada negocio del grupo.') +
+        tarjetaConfigHtml('mdUsuarios', 'Usuarios autorizados', 'Quién puede entrar a Finanzas y a qué negocios.') +
+        tarjetaConfigHtml('mdMfa', 'Autenticación de dos pasos', 'Protege tu cuenta con un código adicional al iniciar sesión.') +
+        tarjetaConfigHtml('mdComparativo', 'Comparativo entre negocios', 'Ingresos, gastos y utilidad de todos tus negocios, lado a lado, para el mismo mes.'))}</div>
+    </div>`;
+
+  if (dashChart1) dashChart1.destroy();
+  if (dashChart2) dashChart2.destroy();
+  dashChart1 = new Chart(document.getElementById('chartVentasNegocio'), {
+    type: 'bar',
+    data: { labels: rows.map(r => r.biz.name), datasets: [{ label: 'Ventas', data: rows.map(r => r.ventasMes), backgroundColor: '#123a70', borderRadius: 6, maxBarThickness: 56 }] },
+    options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: true, grid: { color: '#eef1f6' }, ticks: { callback: v => fmt(v) } }, x: { grid: { display: false } } } }
+  });
+  dashChart2 = new Chart(document.getElementById('chartComposicion'), {
+    type: 'doughnut',
+    data: { labels: ['Efectivo', 'Bancos', 'Prov. pendientes'], datasets: [{ data: [totEfectivo, totBancos, totProv], backgroundColor: ['#1f9d6b', '#123a70', '#c94a4a'] }] },
+    options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'bottom' } } }
+  });
+
+  // Eventos (ids propios «md…» para no chocar con las tarjetas de Configuración)
+  el.querySelectorAll('[data-md-abrir]').forEach(a => a.addEventListener('click', (e) => { e.preventDefault(); miDashEntrar(a.dataset.mdAbrir); }));
+  el.querySelectorAll('[data-md-abrir-btn]').forEach(x => x.addEventListener('click', () => miDashEntrar(x.dataset.mdAbrirBtn)));
+  el.querySelectorAll('[data-md-ir]').forEach(s => s.addEventListener('change', () => { if (s.value) miDashEntrar(s.dataset.mdIr, s.value); }));
+  el.querySelectorAll('[data-md-zip]').forEach(x => x.addEventListener('click', () => { const b = STATE.businesses.find(n => n.id === x.dataset.mdZip); if (b) abrirRespaldoNegocio(b.id, b.name); }));
+  el.querySelectorAll('[data-md-rev]').forEach(td => miDashRevPintar(td.dataset.mdRev));
+  document.getElementById('mdRevisarBtn').addEventListener('click', miDashRevisarTodos);
+  const on = (id, fn) => { const x = document.getElementById(id); if (x) x.addEventListener('click', fn); };
+  on('mdRespaldo', () => abrirRespaldoCompleto());
+  on('mdRestaurar', () => abrirRestaurarArchivos());
+  on('mdNegocios', () => irASeccion('negocios'));
+  on('mdUsuarios', () => openUsuariosModal());
+  on('mdComparativo', () => irASeccion('comparativo'));
+  on('mdMfa', async () => { document.getElementById('modalMfa').classList.add('show'); await renderModalMfa(); });
+  miDashReportesPintar();
+}
+/* ===== fin 06.76 ===== */
 
 /* ============================================================
    VENTAS  +  CONCILIACIÓN — todo en UNA sola tabla horizontal
@@ -29205,7 +29427,7 @@ function busquedaPintar(cargandoServidor) {
 // El respaldo anterior por negocio (Excel/JSON) cubre solo 14 de estas tablas; este las cubre todas.
 // ============================================================================================================
 // Versión de la app: se muestra al final de Configuración y va también en index.html como app.js?v=… para que los navegadores (sobre todo el iPhone) bajen la copia nueva en cada entrega.
-const APP_VERSION = '2026-11-06.75';
+const APP_VERSION = '2026-11-06.76';
 // ===== Direcciones propias por pantalla (2026-11-05.3) ============================================================
 // /negocio/pantalla[/subvista][?mes=AAAA-MM]. La dirección se CONSTRUYE del estado de la app y el estado se RESTAURA de la dirección:
 // por eso Regresar/Adelante, recargar y abrir un enlace funcionan sin tocar cada pantalla. Solo se activa en la raíz del sitio.
@@ -29643,7 +29865,7 @@ function abrirRespaldoNegocio(businessId, nombreNegocio) {
       const avisos = manifiesto.errores.length + manifiesto.avisos.length; try { localStorage.setItem('finanzas_ultimo_respaldo_negocio_' + businessId, JSON.stringify({ fecha: manifiesto.fecha, filas: manifiesto.totalFilas, archivos: manifiesto.archivos.incluidos, avisos })); } catch (_) { /* sin almacenamiento */ }
       registrarAuditoria(businessId, 'exportar', 'Negocios', `Descargó el respaldo completo (ZIP) de "${nombreNegocio}" (${manifiesto.totalFilas} filas, ${manifiesto.archivos.incluidos} archivos, ${avisos} aviso(s))`);
       $('rnBarra').style.width = '100%'; $('rnEstado').innerHTML = `<strong style="color:var(--green);">✓ Listo.</strong> ${manifiesto.totalFilas.toLocaleString('es-MX')} filas de ${Object.keys(manifiesto.tablas).length} tablas${manifiesto.archivos.incluidos ? ` y ${manifiesto.archivos.incluidos} de ${Object.values(manifiesto.archivos.porBucket || {}).reduce((s, x) => s + x.enStorage, 0) || manifiesto.archivos.incluidos} archivos que hay en Storage` : ''}.${avisos ? `<div style="color:#9a6a00;margin-top:6px;">⚠ ${avisos} aviso(s):<br>${[...manifiesto.errores, ...manifiesto.avisos].slice(0, 8).map(revEsc).join('<br>')}<br>El detalle completo está en manifiesto.json dentro del ZIP.</div>` : ' Todas las tablas coinciden con su conteo real.'}`;
-      $('rnCerrar').textContent = 'Cerrar'; const c = document.getElementById('cfgRespaldoNegocio'); if (c) { const p = c.querySelector('p'); if (p) p.innerHTML = respaldoNegocioEstadoHtml(businessId); }
+      $('rnCerrar').textContent = 'Cerrar'; const c = document.getElementById('cfgRespaldoNegocio'); if (c) { const p = c.querySelector('p'); if (p) p.innerHTML = respaldoNegocioEstadoHtml(businessId); } try { miDashRespaldoRefrescar(); } catch (_) { /* Mi Dashboard no está abierto */ }
     } catch (e) { if (control.cancelado || (e && e.message === 'cancelado')) return; $('rnEstado').innerHTML = `<span style="color:var(--red);">No se pudo completar: ${revEsc((e && e.message) || e)}</span>`; $('rnIniciar').disabled = false; $('rnArchivos').disabled = false; corriendo = false; }
   });
 }
@@ -29670,7 +29892,7 @@ function abrirRespaldoCompleto() {
       const avisos = manifiesto.errores.length + manifiesto.avisos.length; try { localStorage.setItem('finanzas_ultimo_respaldo', JSON.stringify({ fecha: manifiesto.fecha, filas: manifiesto.totalFilas, archivos: manifiesto.archivos.incluidos, avisos })); } catch (_) { /* sin almacenamiento */ }
       const b = biz(); if (b) registrarAuditoria(b.id, 'exportar', 'Configuración', `Descargó el respaldo completo (${manifiesto.totalFilas} filas, ${manifiesto.archivos.incluidos} archivos, ${avisos} aviso(s))`);
       $('rcBarra').style.width = '100%'; $('rcEstado').innerHTML = `<strong style="color:var(--green);">✓ Listo.</strong> ${manifiesto.totalFilas.toLocaleString('es-MX')} filas de ${Object.keys(manifiesto.tablas).length} tablas${manifiesto.archivos.incluidos ? ` y ${manifiesto.archivos.incluidos} de ${Object.values(manifiesto.archivos.porBucket || {}).reduce((s, x) => s + x.enStorage, 0) || manifiesto.archivos.incluidos} archivos que hay en Storage` : ''}.${avisos ? `<div style="color:#9a6a00;margin-top:6px;">⚠ ${avisos} aviso(s):<br>${[...manifiesto.errores, ...manifiesto.avisos].slice(0, 8).map(revEsc).join('<br>')}<br>El detalle completo está en manifiesto.json dentro del ZIP.</div>` : ' Todas las tablas coinciden con su conteo real.'}`;
-      $('rcCerrar').textContent = 'Cerrar'; const c = document.getElementById('cfgRespaldo'); if (c) { const p = c.querySelector('p'); if (p) p.innerHTML = respaldoEstadoHtml(); }
+      $('rcCerrar').textContent = 'Cerrar'; const c = document.getElementById('cfgRespaldo'); if (c) { const p = c.querySelector('p'); if (p) p.innerHTML = respaldoEstadoHtml(); } try { miDashRespaldoRefrescar(); } catch (_) { /* Mi Dashboard no está abierto */ }
     } catch (e) { if (control.cancelado || (e && e.message === 'cancelado')) return; $('rcEstado').innerHTML = `<span style="color:var(--red);">No se pudo completar: ${revEsc((e && e.message) || e)}</span>`; $('rcIniciar').disabled = false; $('rcArchivos').disabled = false; corriendo = false; }
   });
 }

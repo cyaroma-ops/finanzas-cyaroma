@@ -1758,7 +1758,7 @@ body:not(.grupos-todos) .mov-grupo-det:not(.abierto){display:none;}
         <div class="nav-divider">General</div>
         <div class="nav-item" data-section="dashboard">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
-          Dashboard
+          <span id="navDashLabel">Dashboard</span>
         </div>
         <div class="nav-divider">Negocio seleccionado</div>
         <div class="nav-item" data-section="ventas">
@@ -1887,6 +1887,7 @@ Transacciones recurrentes
             <h2 id="pageTitle">Dashboard</h2>
             <div class="sub" id="pageSub">Vista consolidada de todos los negocios</div>
           </div>
+          <button type="button" class="btn btn-ghost btn-sm" id="volverMiDash" style="display:none;" title="Volver a Mi Dashboard">← Mi Dashboard</button>
         </div>
         <div class="topbar-actions" id="topbarActions">
           <button type="button" class="btn btn-sm acc-btn" id="accesosBtn" aria-haspopup="dialog" aria-expanded="false" aria-controls="accesosPanel" title="Accesos directos a las operaciones y reportes frecuentes"><b>+</b><span class="acc-txt">Accesos directos</span></button>
@@ -4131,7 +4132,7 @@ Transacciones recurrentes
 </div>
 
 <script src="/config.js"></script>
-<script src="/app.js?v=2026-11-06.75"></script>
+<script src="/app.js?v=2026-11-06.76"></script>
 <div id="alertasPanel" class="alertas-panel" role="dialog" aria-label="Alertas de la Revisión de consistencia" hidden></div>
 </body>
 </html>
