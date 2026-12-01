@@ -29666,7 +29666,7 @@ function busquedaPintar(cargandoServidor) {
 // El respaldo anterior por negocio (Excel/JSON) cubre solo 14 de estas tablas; este las cubre todas.
 // ============================================================================================================
 // Versión de la app: se muestra al final de Configuración y va también en index.html como app.js?v=… para que los navegadores (sobre todo el iPhone) bajen la copia nueva en cada entrega.
-const APP_VERSION = '2026-11-06.79';
+const APP_VERSION = '2026-11-06.80';
 // ===== Direcciones propias por pantalla (2026-11-05.3) ============================================================
 // /negocio/pantalla[/subvista][?mes=AAAA-MM]. La dirección se CONSTRUYE del estado de la app y el estado se RESTAURA de la dirección:
 // por eso Regresar/Adelante, recargar y abrir un enlace funcionan sin tocar cada pantalla. Solo se activa en la raíz del sitio.
@@ -29930,7 +29930,8 @@ async function respaldoListarArchivos(bucket, prefijo = '', fallos = null) { // 
   }
   let k = 0; // subcarpetas: 4 a la vez
   await Promise.all(Array.from({ length: Math.min(4, carpetas.length) }, async () => { while (k < carpetas.length) { const c = carpetas[k++]; out.push(...await respaldoListarArchivos(bucket, c, fallos)); } }));
-  return out;
+  // 06.80 — Supabase crea «.emptyFolderPlaceholder» (0 bytes) cuando una carpeta queda vacía al borrar desde su panel: no es un archivo del usuario, no se lista ni se avisa como «sin registro».
+  return out.filter(x => !/(^|\/)\.emptyFolderPlaceholder$/.test(x.ruta));
 }
 // Recorre el almacén POR NEGOCIO (una carpeta por business_id, más cualquier otra carpeta suelta de la raíz) para no listar todo de una vez.
 async function respaldoListarBucket(bucket, idsNegocio, listarRaiz = true) {
