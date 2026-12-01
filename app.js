@@ -16028,6 +16028,15 @@ async function pedirFolioTraspaso(businessId) {
 }
 const folioOperacionHtml = (m) => (m && m.traspaso_id && m.operacion_folio)
   ? `<span style="display:block;font-size:10.5px;color:var(--muted);" title="Número de operación: sus dos movimientos comparten este número">${escHtml(m.operacion_folio)}</span>` : '';
+// 06.70 — Gasto con varios conceptos: cada concepto es un movimiento normal ligado por gasto_grupo_id. Requiere SQL_06.70 (solo al usar «varios conceptos»).
+const marcaGastoGrupoHtml = (m) => (m && m.gasto_grupo_id)
+  ? `<span class="mov-chip" style="display:inline-block;margin-left:4px;font-size:10.5px;padding:1px 6px;border-radius:8px;background:#eef3ff;color:#2b4fa0;" title="Este gasto trae varios conceptos: cada uno es un renglón con su subcuenta e IVA. Al editar o eliminar se atiende el grupo completo.">varios conceptos</span>` : '';
+async function miembrosGastoGrupo(table, row) {
+  if (!row || !row.gasto_grupo_id) return [];
+  const { data, error } = await sb.from(table).select('*').eq('gasto_grupo_id', row.gasto_grupo_id).eq('business_id', row.business_id).order('created_at');
+  if (error) return [row];
+  return data && data.length ? data : [row];
+}
 // Mensajes claros para lo que ahora rechaza la base de datos
 // Texto claro de un traspaso de dos movimientos (confirmaciones de borrado y de cambio de clasificación): «la salida de $X (fecha) y el depósito de $Y (fecha)».
 function descripcionTraspasoDosMovs(filaA, filaB) {
@@ -16823,6 +16832,20 @@ async function confirmarYEliminarMovimiento(table, row, onDone) {
   const idsAfectados = facturaIdsDe(row);
   const idsAfectadosCliente = facturaIdsClienteDe(row);
 
+  // 06.70 — Gasto con varios conceptos: se elimina el grupo completo (todos sus renglones).
+  if (row.gasto_grupo_id) {
+    const miembros = await miembrosGastoGrupo(table, row);
+    if (miembros.length > 1) {
+      const totalGrupo = miembros.reduce((s, m) => s + (Number(m.cargos) || 0), 0);
+      if (!confirm(`Este gasto trae ${miembros.length} conceptos (total ${fmt(totalGrupo)}). Al eliminarlo se borran TODOS sus conceptos. ¿Continuar?`)) return;
+      for (const m of miembros) { if (await bloqueadoPorCierre(row.business_id, m.fecha)) return; }
+      const { error: eG } = await sb.from(table).delete().in('id', miembros.map(m => m.id));
+      if (eG) { toast('No se pudo eliminar el gasto: ' + eG.message, 'error'); return; }
+      registrarAuditoria(row.business_id, 'eliminar', table === 'fz_bancos_mov' ? 'Bancos' : 'Efectivo', `Gasto de ${miembros.length} conceptos ${row.fecha} · ${row.descripcion||row.proveedor||''} · ${fmt(totalGrupo)}`);
+      onDone();
+      return;
+    }
+  }
   // Traspasos: UNA operación = DOS patas (cargo y abono) ligadas por traspaso_id. Se borra SIEMPRE la operación completa.
   let parejaTraspaso = null;
   if ((row.tipo_salida === 'traspaso' || row.tipo_entrada === 'traspaso') && row.traspaso_id) {
@@ -18277,6 +18300,73 @@ async function openMovimientoModal(contexto, movimientoExistente) {
     renderMovAdjuntoPendiente();
   }
 
+  // ---- 06.70: gasto con varios conceptos (captura por renglones) ----
+  window.__movMulti = { activo: false, miembros: [] };
+  {
+    const g = (id) => document.getElementById(id);
+    const chk = g('movMultiChk'), wrap = g('movMultiWrap'), lineasBox = g('movMultiLineas');
+    const subOpts = (sel) => `<option value="">— subcuenta —</option>` + opcionesSubcuentaHtml(subcuentas, mayores, sel || null);
+    const lineaHtml = (l = {}) => `<div class="mov-multi-linea" data-id="${l.id || ''}" style="display:grid;grid-template-columns:minmax(0,2.2fr) minmax(0,1fr) auto auto;gap:6px;align-items:end;margin-bottom:8px;">
+      <div class="field" style="margin:0;"><label style="font-size:11px;">Subcuenta</label><select class="mm-sub">${subOpts(l.subcuenta_id)}</select></div>
+      <div class="field" style="margin:0;"><label style="font-size:11px;">${esFiscalContableMov ? 'Subtotal' : 'Importe'}</label><input type="text" inputmode="decimal" class="mm-sub-total" placeholder="0.00" value="${l.subtotalTxt || ''}"></div>
+      ${esFiscalContableMov ? `<label style="font-size:12px;display:flex;align-items:center;gap:4px;padding-bottom:9px;white-space:nowrap;"><input type="checkbox" class="mm-iva" ${l.aplica_iva ? 'checked' : ''}> IVA <input type="text" inputmode="decimal" class="mm-pct" value="${l.iva_porcentaje ?? 16}" style="width:44px;padding:3px 4px;"> %</label>` : '<span></span>'}
+      <button type="button" class="btn btn-ghost btn-sm mm-quitar" title="Quitar este concepto" style="margin-bottom:2px;">✕</button>
+      <div class="mm-linea-total" style="grid-column:1/-1;text-align:right;font-size:11.5px;color:var(--muted);"></div>
+    </div>`;
+    const calcLinea = (el) => {
+      const sub = leerMonto(el.querySelector('.mm-sub-total').value) || 0;
+      const aplica = esFiscalContableMov && el.querySelector('.mm-iva') && el.querySelector('.mm-iva').checked;
+      const pct = aplica ? (leerMonto(el.querySelector('.mm-pct').value) || 0) : 0;
+      const iva = Math.round((aplica ? sub * pct / 100 : 0) * 100) / 100;
+      const total = Math.round((sub + iva) * 100) / 100;
+      return { id: el.dataset.id || null, subcuenta_id: el.querySelector('.mm-sub').value || null, subtotal: sub, aplica_iva: !!aplica, iva_porcentaje: aplica ? pct : null, iva_monto: iva, total };
+    };
+    const leerLineas = () => Array.from(lineasBox.querySelectorAll('.mov-multi-linea')).map(calcLinea);
+    window.__movMultiLeer = leerLineas;
+    const recalcular = () => {
+      const ls = leerLineas();
+      lineasBox.querySelectorAll('.mov-multi-linea').forEach((el, i) => { const l = ls[i]; el.querySelector('.mm-linea-total').textContent = l.aplica_iva ? `IVA ${fmt(l.iva_monto)} · renglón ${fmt(l.total)}` : (l.total ? `renglón ${fmt(l.total)}` : ''); });
+      const total = Math.round(ls.reduce((s, l) => s + l.total, 0) * 100) / 100;
+      g('movMultiTotal').textContent = `Total del gasto: ${fmt(total)} (${ls.length} concepto${ls.length === 1 ? '' : 's'})`;
+      if (window.__movMulti.activo) g('movCargos').value = total.toFixed(2);
+    };
+    const agregar = (l) => { lineasBox.insertAdjacentHTML('beforeend', lineaHtml(l)); recalcular(); };
+    lineasBox.addEventListener('input', recalcular); lineasBox.addEventListener('change', recalcular);
+    lineasBox.addEventListener('click', (e) => { const b = e.target.closest('.mm-quitar'); if (!b) return; if (lineasBox.querySelectorAll('.mov-multi-linea').length <= 2) { toast('Un gasto con varios conceptos necesita al menos 2. Si es uno solo, desmarca la casilla.', 'error'); return; } b.closest('.mov-multi-linea').remove(); recalcular(); });
+    g('movMultiAgregar').onclick = () => agregar({});
+    const fijarModo = (on) => {
+      window.__movMulti.activo = on; chk.checked = on; wrap.style.display = on ? '' : 'none';
+      g('movSubcuentaWrap').style.display = (!on && g('movTipoSalida').value === 'gasto') ? 'block' : 'none';
+      g('movIvaWrap').style.display = (!on && g('movTipoSalida').value === 'gasto' && esFiscalContableMov) ? '' : 'none';
+      g('movCargos').readOnly = on; if (on) recalcular();
+    };
+    const puedeMulti = () => g('movTipoSalida').value === 'gasto' && (!movimientoExistente || movimientoExistente.tipo_salida === 'gasto') && !(movimientoExistente && movimientoExistente.traspaso_id);
+    const visToggle = () => { const ok = puedeMulti(); g('movMultiToggleWrap').style.display = ok ? '' : 'none'; if (!ok && window.__movMulti.activo) fijarModo(false); else if (window.__movMulti.activo) fijarModo(true); };
+    chk.onchange = () => {
+      if (chk.checked) {
+        if (!lineasBox.children.length) {
+          const base = movimientoExistente && movimientoExistente.tipo_salida === 'gasto' ? { id: movimientoExistente.id, subcuenta_id: movimientoExistente.subcuenta_id, aplica_iva: !!movimientoExistente.aplica_iva, iva_porcentaje: movimientoExistente.iva_porcentaje, subtotalTxt: fmtInputVal(movimientoExistente.aplica_iva ? (movimientoExistente.subtotal || 0) : (movimientoExistente.cargos || 0)) } : { subcuenta_id: g('movSubcuenta').value || null };
+          agregar(base); agregar({});
+        }
+        fijarModo(true);
+      } else fijarModo(false);
+    };
+    g('movTipoSalida').addEventListener('change', visToggle); g('movTipoSalida').addEventListener('input', visToggle);
+    lineasBox.innerHTML = ''; g('movCargos').readOnly = false; chk.checked = false; wrap.style.display = 'none'; // la ventana se reutiliza: siempre abre limpia
+    visToggle();
+    // Al abrir un renglón de un gasto agrupado, se cargan TODOS sus conceptos.
+    if (movimientoExistente && movimientoExistente.gasto_grupo_id && puedeMulti()) {
+      const tablaM = contexto.tipo === 'efectivo' ? 'fz_efectivo_mov' : 'fz_bancos_mov';
+      const miembros = await miembrosGastoGrupo(tablaM, { ...movimientoExistente, business_id: contexto.businessId });
+      if (miembros.length > 1) {
+        window.__movMulti.miembros = miembros;
+        lineasBox.innerHTML = '';
+        miembros.forEach(m => agregar({ id: m.id, subcuenta_id: m.subcuenta_id, aplica_iva: !!m.aplica_iva, iva_porcentaje: m.iva_porcentaje, subtotalTxt: fmtInputVal(m.aplica_iva ? (m.subtotal || 0) : (m.cargos || 0)) }));
+        fijarModo(true);
+      }
+    }
+  }
+
   modal.classList.add('show');
   document.getElementById('closeMovimiento').onclick = () => modal.classList.remove('show');
   document.getElementById('saveMovimiento').onclick = async (ev) => {
@@ -18294,6 +18384,47 @@ async function openMovimientoModal(contexto, movimientoExistente) {
     const descripcion = document.getElementById('movDescripcion').value || null;
     const tipoElegido = document.getElementById('movTipoSalida').value;
     if (!cargos && !depositos) { toast('Escribe un monto en Cargos o Depósitos.', 'error'); return; }
+    if (window.__movMulti && window.__movMulti.activo && tipoElegido === 'gasto') {
+      // 06.70 — Gasto con varios conceptos: un movimiento por concepto, ligados por gasto_grupo_id. El motor financiero/fiscal los lee como cualquier gasto.
+      if (depositos) { toast('Un gasto con varios conceptos solo lleva Cargos; deja Depósitos en 0.', 'error'); return; }
+      const ls = window.__movMultiLeer();
+      if (ls.length < 2) { toast('Agrega al menos 2 conceptos.', 'error'); return; }
+      if (ls.some(l => !l.subcuenta_id)) { toast('Elige la subcuenta de cada concepto.', 'error'); return; }
+      if (ls.some(l => !(l.total > 0))) { toast('Cada concepto necesita un importe mayor a 0.', 'error'); return; }
+      const tablaG = contexto.tipo === 'efectivo' ? 'fz_efectivo_mov' : 'fz_bancos_mov';
+      const previos = window.__movMulti.miembros && window.__movMulti.miembros.length ? window.__movMulti.miembros : (movimientoExistente ? [movimientoExistente] : []);
+      const grupo = (movimientoExistente && movimientoExistente.gasto_grupo_id) || uid();
+      const compartido = { business_id: contexto.businessId, fecha, proveedor: document.getElementById('movCampo1').value || null, descripcion, depositos: 0, tipo_salida: 'gasto', tipo_entrada: 'otro', gasto_grupo_id: grupo, traspaso_id: null };
+      if (contexto.tipo === 'efectivo') compartido.moneda_id = contexto.refId;
+      else Object.assign(compartido, { cuenta_id: contexto.refId, concepto: document.getElementById('movConcepto').value || null, referencia: document.getElementById('movReferencia').value || null });
+      const filaDe = (l) => ({ ...compartido, cargos: l.total, subcuenta_id: l.subcuenta_id, aplica_iva: esFiscalContableMov ? l.aplica_iva : false, subtotal: (esFiscalContableMov && l.aplica_iva) ? l.subtotal : null, iva_porcentaje: (esFiscalContableMov && l.aplica_iva) ? l.iva_porcentaje : null, iva_monto: esFiscalContableMov ? l.iva_monto : 0 });
+      const idsConservados = new Set(ls.filter(l => l.id).map(l => l.id));
+      const creados = [];
+      for (const l of ls) {
+        if (l.id) {
+          const { error } = await sb.from(tablaG).update(filaDe(l)).eq('id', l.id);
+          if (error) { toast('Error: ' + (/gasto_grupo_id/.test(error.message) ? 'Falta correr SQL_06.70 en Supabase.' : error.message), 'error'); return; }
+        } else {
+          const { data, error } = await sb.from(tablaG).insert(filaDe(l)).select().single();
+          if (error) { toast('Error: ' + (/gasto_grupo_id/.test(error.message) ? 'Falta correr SQL_06.70 en Supabase.' : error.message), 'error'); return; }
+          creados.push(data);
+        }
+      }
+      const aQuitar = previos.filter(m => !idsConservados.has(m.id));
+      if (aQuitar.length) await sb.from(tablaG).delete().in('id', aQuitar.map(m => m.id));
+      for (const file of STATE_movArchivosPendientes) {
+        for (const m of creados) {
+          const subido = await subirAdjunto(tablaG, m.id, contexto.businessId, file);
+          if (subido) await sb.from('fz_adjuntos').insert({ business_id: contexto.businessId, tabla: tablaG, registro_id: m.id, archivo_path: subido.path, archivo_nombre: subido.nombre });
+        }
+      }
+      STATE_movArchivosPendientes = [];
+      registrarAuditoria(contexto.businessId, movimientoExistente ? 'editar' : 'crear', contexto.tipo === 'efectivo' ? 'Efectivo' : 'Bancos', `Gasto de ${ls.length} conceptos ${fecha} · ${descripcion||compartido.proveedor||''} · ${fmt(cargos)}`);
+      modal.classList.remove('show');
+      toast(movimientoExistente ? 'Gasto actualizado.' : `Gasto agregado (${ls.length} conceptos).`);
+      if (contexto.onDone) contexto.onDone();
+      return;
+    }
     const esClasifCliente = tipoElegido === 'cliente';
     if (tipoElegido === 'proveedor' && STATE_movFacturasMonedaMixta) { toast('Las facturas marcadas tienen monedas distintas — selecciona facturas de una sola moneda antes de guardar.', 'error'); return; }
     if (esClasifCliente && STATE_movFacturasClienteMonedaMixta) { toast('Las facturas marcadas tienen monedas distintas — selecciona facturas de una sola moneda antes de guardar.', 'error'); return; }
@@ -19043,7 +19174,7 @@ async function renderMonedaLedger(moneda, businessId, conceptosEfectivo) {
     return `<tr${estiloFila}>
       <td data-rol="principal">${fechaCorta(r.fecha)}</td>
       <td data-rol="importe" class="ledger-movimiento-resumen" style="font-weight:600;">${resumenMovil}</td>
-      <td class="ledger-input-detalle">${escHtml(tipoPolizaDerivado(r))}${marcaTraspasoHtml(infoTraspaso, r)}${folioOperacionHtml(r)}</td>
+      <td class="ledger-input-detalle">${escHtml(tipoPolizaDerivado(r))}${marcaTraspasoHtml(infoTraspaso, r)}${folioOperacionHtml(r)}${marcaGastoGrupoHtml(r)}</td>
       <td data-rol="secundario">${celdaTerceroLedger(r, r.proveedor, false)}</td>
       <td data-rol="estado" class="ledger-saldo-movil"><span class="ledger-saldo-label">Saldo</span> ${fmtNum(saldo)}</td>
       <td data-rol="meta" class="ledger-input-detalle">${textoLedger(r.descripcion)}</td>
@@ -19460,7 +19591,7 @@ async function renderBancoLedger(cuentaId, businessId, conceptosTarjetas) {
     return `<tr${estiloFila}>
       <td data-rol="principal">${fechaCorta(m.fecha)}${conciliadoIcono}</td>
       <td data-rol="importe" class="ledger-movimiento-resumen" style="font-weight:600;">${resumenMovil}</td>
-      <td class="ledger-input-detalle">${escHtml(tipoPolizaDerivado(m))}${marcaTraspasoHtml(infoTraspaso, m)}${folioOperacionHtml(m)}</td>
+      <td class="ledger-input-detalle">${escHtml(tipoPolizaDerivado(m))}${marcaTraspasoHtml(infoTraspaso, m)}${folioOperacionHtml(m)}${marcaGastoGrupoHtml(m)}</td>
       <td data-rol="secundario">${celdaTerceroLedger(m, m.proveedor, false)}</td>
       <td data-rol="estado" class="ledger-saldo-movil"><span class="ledger-saldo-label">Saldo</span> ${escHtml(pfxBanco)} ${fmt(saldo)}</td>
       <td class="ledger-input-detalle">${textoLedger(m.concepto || m.descripcion)}</td>
@@ -29010,7 +29141,7 @@ function busquedaPintar(cargandoServidor) {
 // El respaldo anterior por negocio (Excel/JSON) cubre solo 14 de estas tablas; este las cubre todas.
 // ============================================================================================================
 // Versión de la app: se muestra al final de Configuración y va también en index.html como app.js?v=… para que los navegadores (sobre todo el iPhone) bajen la copia nueva en cada entrega.
-const APP_VERSION = '2026-11-06.69';
+const APP_VERSION = '2026-11-06.70';
 // ===== Direcciones propias por pantalla (2026-11-05.3) ============================================================
 // /negocio/pantalla[/subvista][?mes=AAAA-MM]. La dirección se CONSTRUYE del estado de la app y el estado se RESTAURA de la dirección:
 // por eso Regresar/Adelante, recargar y abrir un enlace funcionan sin tocar cada pantalla. Solo se activa en la raíz del sitio.

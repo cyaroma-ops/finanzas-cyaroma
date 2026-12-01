@@ -637,7 +637,7 @@ input.cell:focus,select.cell:focus{outline:none;border-color:var(--navy-3);backg
 #movWorkspace #movCargos.mov-imp-cero,#movWorkspace #movDepositos.mov-imp-cero{background:#f3f5f9;color:var(--muted);font-weight:600;}
 #movWorkspace #movCargos.mov-imp-activo,#movWorkspace #movDepositos.mov-imp-activo{background:#fff9ea;border-color:#d9be7e;}
 #movWorkspace .mov-clasif-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;}
-#movWorkspace .mov-clasif-grid>#movIvaWrap,#movWorkspace .mov-clasif-grid>#movFacturasWrap,#movWorkspace .mov-clasif-grid>#movFacturasClienteWrap{grid-column:1/-1;margin-bottom:0;}
+#movWorkspace .mov-clasif-grid>#movMultiWrap,#movWorkspace .mov-clasif-grid>#movMultiToggleWrap,#movWorkspace .mov-clasif-grid>#movIvaWrap,#movWorkspace .mov-clasif-grid>#movFacturasWrap,#movWorkspace .mov-clasif-grid>#movFacturasClienteWrap{grid-column:1/-1;margin-bottom:0;}
 #movWorkspace .mov-card-cab{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;}
 #movWorkspace .mov-card-cab .mov-card-titulo{margin:0;}
 #movWorkspace .mov-chips{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end;}
@@ -3977,6 +3977,16 @@ Transacciones recurrentes
       <label>Subcuenta</label>
       <select id="movSubcuenta"></select>
     </div>
+    <div id="movMultiToggleWrap" style="display:none;margin:-4px 0 10px;">
+      <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;"><input type="checkbox" id="movMultiChk"> Esta nota o factura trae varios conceptos (ej. verduras y proteínas)</label>
+    </div>
+    <div id="movMultiWrap" style="display:none;border:1.5px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:12px;">
+      <div style="font-size:11px;font-weight:700;letter-spacing:.03em;color:var(--muted);text-transform:uppercase;margin-bottom:8px;">Conceptos del gasto</div>
+      <div id="movMultiLineas"></div>
+      <button type="button" class="btn btn-ghost btn-sm" id="movMultiAgregar" style="margin-top:6px;">+ Agregar concepto</button>
+      <div id="movMultiTotal" style="margin-top:10px;font-size:13px;font-weight:600;text-align:right;"></div>
+      <p style="font-size:11px;color:var(--muted);margin-top:6px;">El Cargo es la suma de los conceptos. Se guarda como un solo gasto agrupado: cada concepto queda en su subcuenta y, si desglosa IVA, con su propio IVA.</p>
+    </div>
     <div id="movIvaWrap" style="display:none;border:1.5px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:12px;">
       <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;margin-bottom:8px;">
         <input type="checkbox" id="movAplicaIva"> Este gasto desglosa IVA (ej. comisiones bancarias)
@@ -4122,7 +4132,7 @@ Transacciones recurrentes
 </div>
 
 <script src="/config.js"></script>
-<script src="/app.js?v=2026-11-06.69"></script>
+<script src="/app.js?v=2026-11-06.70"></script>
 <div id="alertasPanel" class="alertas-panel" role="dialog" aria-label="Alertas de la Revisión de consistencia" hidden></div>
 </body>
 </html>
