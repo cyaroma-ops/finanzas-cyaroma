@@ -431,6 +431,41 @@ const TABLA_MODULO_LABEL = { fz_proveedores: 'Proveedores', fz_bancos_mov: 'Banc
 // Antes los archivos se quedaban en Storage sin registro (el respaldo los avisaba como «sin registro»).
 // Ahora: Conservarlos (como siempre; opción por defecto) · Eliminarlos también · Pasarlos a otra factura (solo facturas de proveedor
 // con el mismo importe) · Cancelar. No cambia ningún cálculo; los archivos solo se tocan DESPUÉS de que el registro se eliminó bien.
+// ===== 06.81 — «Eliminar» menos visible y con confirmación clara =====
+// Menú ⋯ (delegado): abre/cierra el menú de acciones de las ventanas de movimiento y póliza.
+document.addEventListener('click', (e) => {
+  const btn = e.target.closest && e.target.closest('.eliminar-mas-btn');
+  document.querySelectorAll('.eliminar-mas.abierto').forEach(w => { if (!btn || w !== btn.closest('.eliminar-mas')) w.classList.remove('abierto'); });
+  if (btn) { e.stopPropagation(); btn.closest('.eliminar-mas').classList.toggle('abierto'); }
+}, true);
+// Confirmación propia de la app: muestra QUÉ se va a eliminar, el foco queda en «Cancelar» (un Enter sin pensar no elimina nada) y,
+// si se pide una palabra (pólizas), el botón rojo solo se activa al escribirla. Devuelve true/false.
+function confirmarEliminacion(o) {
+  o = o || {};
+  return new Promise((resolve) => {
+    const bg = document.createElement('div');
+    bg.className = 'modal-bg show'; bg.style.zIndex = '450';
+    bg.innerHTML = `<div class="modal" style="width:min(440px,92vw);" role="alertdialog" aria-modal="true">
+      <h3>${escHtml(o.titulo || 'Eliminar')}</h3>
+      <div style="font-size:13px;margin:10px 0;line-height:1.5;">${o.detalleHtml || ''}</div>
+      <p style="font-size:12.5px;color:var(--muted);margin:0 0 10px;">${escHtml(o.aviso || 'Esta acción no se puede deshacer. Queda registrada en Auditoría.')}</p>
+      ${o.palabra ? `<label style="font-size:12.5px;display:block;margin-bottom:10px;">Para confirmar, escribe <strong>${escHtml(o.palabra)}</strong><input type="text" id="confElimPalabra" autocomplete="off" style="width:100%;margin-top:6px;"></label>` : ''}
+      <div class="modal-actions">
+        <button class="btn btn-ghost" id="confElimCancelar">Cancelar</button>
+        <button class="btn btn-danger" id="confElimOk" ${o.palabra ? 'disabled' : ''}>${escHtml(o.textoBoton || 'Sí, eliminar')}</button>
+      </div></div>`;
+    document.body.appendChild(bg);
+    const cerrar = (v) => { document.removeEventListener('keydown', onKey, true); bg.remove(); resolve(v); };
+    const ok = bg.querySelector('#confElimOk'), inp = bg.querySelector('#confElimPalabra');
+    const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); cerrar(false); } };
+    document.addEventListener('keydown', onKey, true);
+    bg.querySelector('#confElimCancelar').addEventListener('click', () => cerrar(false));
+    ok.addEventListener('click', () => { if (!ok.disabled) cerrar(true); });
+    if (inp) inp.addEventListener('input', () => { ok.disabled = inp.value.trim().toUpperCase() !== String(o.palabra).toUpperCase(); });
+    bg.querySelector('#confElimCancelar').focus();
+  });
+}
+
 async function preguntarAdjuntosAlEliminar(tabla, registroIds, businessId, opts) {
   opts = opts || {};
   const ids = (Array.isArray(registroIds) ? registroIds : [registroIds]).filter(Boolean);
@@ -17342,6 +17377,16 @@ async function confirmarYEliminarMovimiento(table, row, onDone) {
       return;
     }
   }
+  // 06.81 — confirmación clara de qué se elimina (antes no había una para un movimiento sin pagos ni ligas)
+  {
+    const montoC = Number(row.cargos) > 0 ? Number(row.cargos) : Number(row.depositos) || 0;
+    const quien = row.descripcion || row.proveedor || row.concepto || '(sin descripción)';
+    const ok = await confirmarEliminacion({
+      titulo: table === 'fz_bancos_mov' ? 'Eliminar movimiento de Bancos' : 'Eliminar movimiento de Efectivo',
+      detalleHtml: `<strong>${escHtml(quien)}</strong><br>${escHtml(row.fecha || '')} · ${Number(row.cargos) > 0 ? 'Salida' : 'Entrada'} de <strong>${fmt(montoC)}</strong>${row.operacion_folio ? '<br>Operación ' + escHtml(row.operacion_folio) : ''}`
+    });
+    if (!ok) return;
+  }
   // 06.79 — si el movimiento tiene archivos adjuntos, se pregunta qué hacer con ellos (antes de revertir o borrar nada)
   const dAdjM = await preguntarAdjuntosAlEliminar(table, row.id, row.business_id);
   if (dAdjM.accion === 'cancelar') return;
@@ -18317,7 +18362,7 @@ async function openMovimientoModal(contexto, movimientoExistente) {
   document.getElementById('movSubcuentaWrap').style.display = 'none';
   document.getElementById('movFacturasWrap').style.display = 'none';
   document.getElementById('movFacturasClienteWrap').style.display = 'none';
-  document.getElementById('deleteMovimiento').style.display = movimientoExistente ? '' : 'none';
+  document.getElementById('movMasWrap').style.display = movimientoExistente ? '' : 'none'; document.getElementById('movMasWrap').classList.remove('abierto');
 
   if (contexto.tipo === 'efectivo') {
     document.getElementById('movLabel1').textContent = 'Proveedor';
@@ -19136,6 +19181,7 @@ async function openMovimientoModal(contexto, movimientoExistente) {
     }
   };
   document.getElementById('deleteMovimiento').onclick = async () => {
+    document.getElementById('movMasWrap').classList.remove('abierto');
     if (!movimientoExistente) return;
     const table = contexto.tipo === 'efectivo' ? 'fz_efectivo_mov' : 'fz_bancos_mov';
     await confirmarYEliminarMovimiento(table, { ...movimientoExistente, business_id: contexto.businessId }, () => {
@@ -29666,7 +29712,7 @@ function busquedaPintar(cargandoServidor) {
 // El respaldo anterior por negocio (Excel/JSON) cubre solo 14 de estas tablas; este las cubre todas.
 // ============================================================================================================
 // Versión de la app: se muestra al final de Configuración y va también en index.html como app.js?v=… para que los navegadores (sobre todo el iPhone) bajen la copia nueva en cada entrega.
-const APP_VERSION = '2026-11-06.80';
+const APP_VERSION = '2026-11-06.81';
 // ===== Direcciones propias por pantalla (2026-11-05.3) ============================================================
 // /negocio/pantalla[/subvista][?mes=AAAA-MM]. La dirección se CONSTRUYE del estado de la app y el estado se RESTAURA de la dirección:
 // por eso Regresar/Adelante, recargar y abrir un enlace funcionan sin tocar cada pantalla. Solo se activa en la raíz del sitio.
@@ -31897,6 +31943,7 @@ function polizaCardHtmlBorrador(borrador) {
   return `
     <div class="card" style="background:#fbfcfe;border:1.5px solid var(--line);margin-bottom:16px;position:relative;">
       <button class="poliza-cerrar-x" title="Cerrar" style="position:absolute;top:10px;right:14px;background:none;border:none;font-size:20px;color:var(--muted);cursor:pointer;line-height:1;">✕</button>
+      ${!borrador.esNueva ? `<span class="eliminar-mas" style="position:absolute;top:9px;right:48px;"><button type="button" class="eliminar-mas-btn" title="Más acciones">⋯</button><span class="eliminar-mas-menu"><button type="button" class="poliza-del" data-id="${p.id}">Eliminar póliza…</button></span></span>` : ''}
       <div class="card-head pz-head">
         <div class="pz-titulo">
           <span class="pz-num">${borrador.esNueva ? `Nueva póliza · No. ${escHtml(String(p.numero ?? '—'))}` : 'Póliza #' + escHtml(String(p.numero ?? '—'))}</span>
@@ -31946,7 +31993,6 @@ function polizaCardHtmlBorrador(borrador) {
       <div class="pb-tot"><span>Diferencia por cuadrar</span><strong class="pb-diff ${estadoVisualPoliza(lineasPoliza).vacia ? '' : (cuadrada ? 'ok' : 'mal')}">${fmt(diff)}</strong></div>
       <span class="badge ${estadoVisualPoliza(lineasPoliza).cls}">${estadoVisualPoliza(lineasPoliza).txt}</span>
       <div class="pb-acc">
-        ${!borrador.esNueva ? `<button class="btn btn-ghost btn-sm poliza-del" data-id="${p.id}" style="color:var(--red);">Eliminar póliza</button>` : ''}
         <button class="btn btn-gold poliza-guardar">Guardar</button>
       </div>
     </div>
@@ -32233,9 +32279,19 @@ function wireBorradorPolizaHandlers(wrap) {
   ligarUnaVez(cerrarXBtn, 'click', cerrarModalPolizaConfirmando);
   const delBtn = wrap.querySelector('.poliza-del');
   if (delBtn) ligarUnaVez(delBtn, 'click', async () => {
-    if (!confirm('¿Estás seguro que deseas eliminar esta póliza? Esta acción no se puede deshacer.')) return;
     const businessId = STATE_polizaBorrador.businessId;
     const p = STATE_polizaBorrador.poliza;
+    {
+      const ls = STATE_polizaBorrador.lineas || [];
+      const totC = ls.reduce((a, l) => a + (Number(l.cargo) || 0), 0);
+      const okP = await confirmarEliminacion({
+        titulo: 'Eliminar póliza',
+        detalleHtml: `<strong>Póliza #${escHtml(p.numero ?? '—')}</strong> · ${escHtml(p.fecha || '')}<br>${escHtml(p.concepto || 'sin concepto')}<br>${ls.length} línea(s) · total ${fmt(totC)}`,
+        aviso: 'Se eliminan también todas sus líneas. Esta acción no se puede deshacer; queda registrada en Auditoría.',
+        palabra: 'ELIMINAR', textoBoton: 'Eliminar póliza'
+      });
+      if (!okP) return;
+    }
     if (await bloqueadoPorCierre(businessId, p.fecha)) return;
     const dAdjP = await preguntarAdjuntosAlEliminar('fz_polizas', p.id, businessId); // 06.79
     if (dAdjP.accion === 'cancelar') return;

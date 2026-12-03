@@ -264,6 +264,13 @@ h1,h2,h3,.serif{font-family:'Cormorant Garamond',serif;}
 .cc-menu button{display:block;width:100%;text-align:left;border:none;background:none;padding:8px 10px;border-radius:7px;font:13px Inter,sans-serif;color:var(--navy-1);cursor:pointer;}
 .cc-menu button:hover,.cc-menu button:focus-visible{background:#eef3fb;outline:none;}
 .cc-menu .row-del{color:#c0392b;border-top:1px solid var(--line);border-radius:0 0 7px 7px;margin-top:3px;}
+.eliminar-mas{position:relative;display:inline-block;}
+.eliminar-mas-btn{width:30px;height:28px;border:1px solid var(--line);border-radius:7px;background:#fff;color:var(--muted);font:700 16px/1 Inter,sans-serif;cursor:pointer;letter-spacing:1px;}
+.eliminar-mas-btn:hover,.eliminar-mas.abierto .eliminar-mas-btn{background:#eef3fb;color:var(--navy-1);}
+.eliminar-mas-menu{display:none;position:absolute;right:0;top:34px;z-index:20;min-width:210px;background:#fff;border:1px solid var(--line);border-radius:10px;box-shadow:0 10px 28px rgba(18,38,74,.22);padding:5px;}
+.eliminar-mas.abierto .eliminar-mas-menu{display:block;}
+.eliminar-mas-menu button{display:block;width:100%;text-align:left;border:none;background:none;padding:8px 10px;border-radius:7px;font:13px Inter,sans-serif;color:#c0392b;cursor:pointer;}
+.eliminar-mas-menu button:hover,.eliminar-mas-menu button:focus-visible{background:#fbeaea;outline:none;}
 .hub-bg{position:fixed;inset:0;background:rgba(10,31,61,.45);z-index:950;display:flex;align-items:flex-start;justify-content:center;padding:9vh 12px 12px;overflow:auto;}
 .hub{background:#fff;border-radius:16px;box-shadow:0 20px 60px rgba(10,31,61,.35);width:min(780px,100%);padding:20px 22px 22px;}
 .hub-head{display:flex;align-items:flex-start;gap:12px;margin-bottom:14px;}
@@ -3928,7 +3935,10 @@ Transacciones recurrentes
 <!-- Modal: agregar movimiento (Bancos o Efectivo) -->
 <div class="modal-bg" id="modalMovimiento">
   <div class="modal modal-workspace">
+    <div style="position:relative;flex-shrink:0;">
     <h3 id="modalMovimientoTitulo">Agregar movimiento</h3>
+    <span class="eliminar-mas" id="movMasWrap" style="display:none;position:absolute;top:0;right:0;"><button type="button" class="eliminar-mas-btn" title="Más acciones">⋯</button><span class="eliminar-mas-menu"><button type="button" id="deleteMovimiento">Eliminar este movimiento…</button></span></span>
+    </div>
     <div class="doc-workspace" id="movWorkspace">
     <div class="doc-workspace-panel-captura">
 <div class="mov-cap-grid" id="movCapGrid">
@@ -4066,7 +4076,6 @@ Transacciones recurrentes
     </div>
     <div class="modal-actions">
       <button class="btn btn-ghost" id="closeMovimiento">Cancelar</button>
-      <button class="btn btn-ghost" id="deleteMovimiento" style="display:none;color:var(--red);">Eliminar</button>
       <button class="btn btn-gold" id="saveMovimiento">Guardar</button>
     </div>
   </div>
@@ -4136,7 +4145,7 @@ Transacciones recurrentes
 </div>
 
 <script src="/config.js"></script>
-<script src="/app.js?v=2026-11-06.80"></script>
+<script src="/app.js?v=2026-11-06.81"></script>
 <div id="alertasPanel" class="alertas-panel" role="dialog" aria-label="Alertas de la Revisión de consistencia" hidden></div>
 </body>
 </html>
