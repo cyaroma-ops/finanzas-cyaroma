@@ -271,6 +271,8 @@ h1,h2,h3,.serif{font-family:'Cormorant Garamond',serif;}
 .eliminar-mas.abierto .eliminar-mas-menu{display:block;}
 .eliminar-mas-menu button{display:block;width:100%;text-align:left;border:none;background:none;padding:8px 10px;border-radius:7px;font:13px Inter,sans-serif;color:#c0392b;cursor:pointer;}
 .eliminar-mas-menu button:hover,.eliminar-mas-menu button:focus-visible{background:#fbeaea;outline:none;}
+.eliminar-mas-menu button.neutro{color:var(--navy-1);}
+.eliminar-mas-menu button.neutro:hover,.eliminar-mas-menu button.neutro:focus-visible{background:#eef3fb;}
 .hub-bg{position:fixed;inset:0;background:rgba(10,31,61,.45);z-index:950;display:flex;align-items:flex-start;justify-content:center;padding:9vh 12px 12px;overflow:auto;}
 .hub{background:#fff;border-radius:16px;box-shadow:0 20px 60px rgba(10,31,61,.35);width:min(780px,100%);padding:20px 22px 22px;}
 .hub-head{display:flex;align-items:flex-start;gap:12px;margin-bottom:14px;}
@@ -3937,7 +3939,7 @@ Transacciones recurrentes
   <div class="modal modal-workspace">
     <div style="position:relative;flex-shrink:0;">
     <h3 id="modalMovimientoTitulo">Agregar movimiento</h3>
-    <span class="eliminar-mas" id="movMasWrap" style="display:none;position:absolute;top:0;right:0;"><button type="button" class="eliminar-mas-btn" title="Más acciones">⋯</button><span class="eliminar-mas-menu"><button type="button" id="deleteMovimiento">Eliminar este movimiento…</button></span></span>
+    <span class="eliminar-mas" id="movMasWrap" style="display:none;position:absolute;top:0;right:0;"><button type="button" class="eliminar-mas-btn" title="Más acciones">⋯</button><span class="eliminar-mas-menu"><button type="button" id="movCambiarCuenta" class="neutro">Cambiar de cuenta…</button><button type="button" id="deleteMovimiento">Eliminar este movimiento…</button></span></span>
     </div>
     <div class="doc-workspace" id="movWorkspace">
     <div class="doc-workspace-panel-captura">
@@ -4145,7 +4147,7 @@ Transacciones recurrentes
 </div>
 
 <script src="/config.js"></script>
-<script src="/app.js?v=2026-11-06.82"></script>
+<script src="/app.js?v=2026-11-06.83"></script>
 <div id="alertasPanel" class="alertas-panel" role="dialog" aria-label="Alertas de la Revisión de consistencia" hidden></div>
 </body>
 </html>

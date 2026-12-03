@@ -543,7 +543,7 @@ async function preguntarAdjuntosAlEliminar(tabla, registroIds, businessId, opts)
       <p style="font-size:13px;margin:0 0 8px;">¿Qué hacemos con ${n === 1 ? 'él' : 'ellos'}?</p>
       <label style="display:flex;gap:8px;align-items:flex-start;font-size:13px;margin-bottom:8px;cursor:pointer;"><input type="radio" name="adjElimAccion" value="conservar" checked style="margin-top:3px;"><span><strong>Conservarlos</strong><br><span style="color:var(--muted);font-size:12px;">Quedan guardados, pero sin registro (no se verán en la app).</span></span></label>
       <label style="display:flex;gap:8px;align-items:flex-start;font-size:13px;margin-bottom:8px;cursor:pointer;"><input type="radio" name="adjElimAccion" value="eliminar" style="margin-top:3px;"><span><strong>Eliminarlos también</strong><br><span style="color:var(--muted);font-size:12px;">Se borran de forma definitiva. Después no se pueden recuperar desde la app.</span></span></label>
-      ${candidatos.length ? `<label style="display:flex;gap:8px;align-items:flex-start;font-size:13px;margin-bottom:8px;cursor:pointer;"><input type="radio" name="adjElimAccion" value="pasar" style="margin-top:3px;"><span style="flex:1;"><strong>Pasarlos a otra factura</strong> <span style="color:var(--muted);font-size:12px;">(mismo importe)</span><br><select id="adjElimDestino" style="width:100%;margin-top:6px;font-size:12.5px;">${candidatos.map(c => `<option value="${escAttr(c.id)}">${escHtml((c.proveedor || '(sin proveedor)') + ' · ' + (c.factura || 's/f') + ' · ' + (c.fecha || ''))}</option>`).join('')}</select></span></label>` : ''}
+      ${candidatos.length ? `<label style="display:flex;gap:8px;align-items:flex-start;font-size:13px;margin-bottom:8px;cursor:pointer;"><input type="radio" name="adjElimAccion" value="pasar" style="margin-top:3px;"><span style="flex:1;"><strong>Pasarlos a otra factura</strong> <span style="color:var(--muted);font-size:12px;">(mismo importe)</span><br><div class="field" style="margin:6px 0 0;"><select id="adjElimDestino">${candidatos.map(c => `<option value="${escAttr(c.id)}">${escHtml((c.proveedor || '(sin proveedor)') + ' · ' + (c.factura || 's/f') + ' · ' + (c.fecha || ''))}</option>`).join('')}</select></div></span></label>` : ''}
       <div class="modal-actions">
         <button class="btn btn-ghost" id="adjElimCancelar">Cancelar</button>
         <button class="btn btn-gold" id="adjElimContinuar">Continuar</button>
@@ -17482,6 +17482,71 @@ async function importarMovimientosBancoEfectivo(tabla, rows, businessId, cuentaR
   return true;
 }
 
+// ===== 06.83 — Cambiar un movimiento de Efectivo/Bancos a otra cuenta (misma moneda) =====
+// Solo cambia la cuenta de ESE movimiento (un UPDATE de cuenta_id / moneda_id). No toca importes, fechas, pagos ni conciliaciones.
+// Se niega (con explicación) si el periodo está cerrado, si es parte de un traspaso, si pagó/cobró facturas o impuestos, si viene de una venta o si ya está conciliado.
+async function cambiarCuentaMovimiento(table, rowIn, onDone, opts) {
+  opts = opts || {};
+  const esEf = table === 'fz_efectivo_mov', col = esEf ? 'moneda_id' : 'cuenta_id';
+  const aviso = (m) => { alert(m); return false; };
+  const { data: row } = await sb.from(table).select('*').eq('id', rowIn.id).maybeSingle();
+  if (!row) { toast('No se encontró el movimiento.', 'error'); return false; }
+  const bizId = row.business_id;
+  if (await bloqueadoPorCierre(bizId, row.fecha)) return false;
+  if (row.traspaso_id || row.tipo_salida === 'traspaso' || row.tipo_entrada === 'traspaso') return aviso('Este movimiento es parte de un traspaso: su cuenta es parte de la operación y no se puede cambiar. Si fue un error, elimina el traspaso y captúralo de nuevo.');
+  if (facturaIdsDe(row).length || facturaIdsClienteDe(row).length || ['proveedor', 'cliente'].includes(row.tipo_salida) || row.tipo_entrada === 'cliente' || row.venta_id) return aviso('Este movimiento está ligado a facturas (pago o cobro) o a una venta, y cambiar su cuenta alteraría esos registros. Para moverlo, elimínalo y captúralo de nuevo en la cuenta correcta (lo eliminado queda en Auditoría → Eliminados).');
+  if (!esEf && row.conciliado) return aviso('Este movimiento ya está conciliado con el estado de cuenta del banco, así que no se puede cambiar de cuenta.');
+  const ligas = await Promise.all([
+    sb.from('fz_pagos_aplicados').select('id').eq('origen_tabla', table).eq('origen_id', row.id).limit(1),
+    sb.from('fz_cobros_aplicados').select('id').eq('origen_tabla', table).eq('origen_id', row.id).limit(1),
+    sb.from('fz_aplicaciones_pago_fiscal').select('id').eq('origen_tabla', table).eq('origen_id', row.id).limit(1),
+    sb.from('fz_proveedores').select('id').eq('origen_tabla', table).eq('origen_id', row.id).limit(1),
+  ]);
+  if (ligas.some(r => r.error)) { toast('No se pudo comprobar si el movimiento está ligado a otros registros; no se cambió nada.', 'error'); return false; }
+  if (ligas.some(r => (r.data || []).length)) return aviso('Este movimiento tiene pagos, cobros o créditos aplicados, y cambiar su cuenta alteraría esos registros. Para moverlo, elimínalo y captúralo de nuevo en la cuenta correcta.');
+  const { data: cuentas, error: eC } = await sb.from(esEf ? 'fz_efectivo_monedas' : 'fz_bancos_cuentas').select('*').eq('business_id', bizId);
+  if (eC) { toast('No se pudieron leer las cuentas: ' + eC.message, 'error'); return false; }
+  const cod = (c) => esEf ? codigoDeCaja(c) : String(c.moneda || 'MXN').toUpperCase();
+  const actual = (cuentas || []).find(c => c.id === row[col]);
+  if (!actual) { toast('No se encontró la cuenta actual del movimiento.', 'error'); return false; }
+  const destinos = (cuentas || []).filter(c => c.id !== actual.id && c.activo !== false && cod(c) === cod(actual));
+  if (!destinos.length) return aviso(`No hay otra ${esEf ? 'caja' : 'cuenta de banco'} en ${cod(actual)} a la que moverlo (solo se permite entre cuentas de la misma moneda).`);
+  let concsPosteriores = new Set();
+  if (!esEf) {
+    const { data: cs } = await sb.from('fz_conciliaciones_bancarias').select('cuenta_id, fecha_corte').eq('business_id', bizId).in('cuenta_id', [actual.id, ...destinos.map(d => d.id)]).gte('fecha_corte', row.fecha);
+    concsPosteriores = new Set((cs || []).map(c => c.cuenta_id));
+  }
+  const monto = Number(row.cargos) > 0 ? Number(row.cargos) : Number(row.depositos) || 0;
+  const destinoId = await new Promise((resolve) => {
+    const bg = document.createElement('div'); bg.className = 'modal-bg show'; bg.style.zIndex = '450';
+    bg.innerHTML = `<div class="modal" style="width:min(460px,92vw);" role="dialog" aria-modal="true">
+      <h3>Cambiar de cuenta</h3>
+      <div style="font-size:13px;margin:10px 0;line-height:1.5;"><strong>${escHtml(row.descripcion || row.proveedor || '(sin descripción)')}</strong><br>${escHtml(row.fecha || '')} · ${Number(row.cargos) > 0 ? 'Salida' : 'Entrada'} de <strong>${fmt(monto)}</strong><br>Hoy está en: <strong>${escHtml((esEf ? 'Caja — ' : 'Banco — ') + actual.nombre)}</strong> (${escHtml(cod(actual))})</div>
+      <div class="field"><label>Pasarlo a</label><select id="ccDestino">${destinos.map(d => `<option value="${escAttr(d.id)}">${escHtml((esEf ? 'Caja — ' : 'Banco — ') + d.nombre)}</option>`).join('')}</select></div>
+      <p style="font-size:12.5px;color:var(--muted);margin:0 0 8px;">Cambia solo la cuenta; el importe, la fecha y lo demás no se tocan. Los saldos de las dos cuentas se ajustan solos. Queda registrado en Auditoría.${opts.desdeModal ? ' Si editaste otros datos en esta ventana sin guardar, se descartan.' : ''}</p>
+      <div id="ccAviso" style="display:none;font-size:12.5px;background:#fff6e0;border-left:4px solid #d9a441;padding:7px 10px;border-radius:4px;margin-bottom:8px;">Esta cuenta tiene una conciliación bancaria con corte igual o posterior a la fecha del movimiento. Esa conciliación ya guardada <strong>no se recalcula</strong>: revísala después.</div>
+      <div class="modal-actions"><button class="btn btn-ghost" id="ccCancelar">Cancelar</button><button class="btn btn-gold" id="ccOk">Cambiar de cuenta</button></div></div>`;
+    document.body.appendChild(bg);
+    const sel = bg.querySelector('#ccDestino'), av = bg.querySelector('#ccAviso');
+    const pintaAviso = () => { av.style.display = (concsPosteriores.has(actual.id) || concsPosteriores.has(sel.value)) ? '' : 'none'; };
+    sel.addEventListener('change', pintaAviso); pintaAviso();
+    const cerrar = (v) => { document.removeEventListener('keydown', onKey, true); bg.remove(); resolve(v); };
+    const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); cerrar(null); } };
+    document.addEventListener('keydown', onKey, true);
+    bg.querySelector('#ccCancelar').addEventListener('click', () => cerrar(null));
+    bg.querySelector('#ccOk').addEventListener('click', () => cerrar(sel.value));
+    bg.querySelector('#ccCancelar').focus();
+  });
+  if (!destinoId) return false;
+  const destino = destinos.find(d => d.id === destinoId);
+  const { error } = await sb.from(table).update({ [col]: destinoId }).eq('id', row.id);
+  if (error) { toast('No se pudo cambiar de cuenta: ' + error.message, 'error'); return false; }
+  registrarAuditoria(bizId, 'editar', esEf ? 'Efectivo' : 'Bancos', `Cambió de cuenta · movimiento ${row.fecha} · ${row.descripcion || row.proveedor || ''} · ${fmt(monto)}: ${(esEf ? 'Caja — ' : 'Banco — ') + actual.nombre} → ${(esEf ? 'Caja — ' : 'Banco — ') + destino.nombre}`);
+  toast(`Movimiento pasado a ${destino.nombre}.`);
+  if (onDone) onDone();
+  return true;
+}
+
 async function confirmarYEliminarMovimiento(table, row, onDone) {
   if (await bloqueadoPorCierre(row.business_id, row.fecha)) return;
   const idsAfectados = facturaIdsDe(row);
@@ -19312,6 +19377,12 @@ async function openMovimientoModal(contexto, movimientoExistente) {
       btnGuardarMov.disabled = false; btnGuardarMov.textContent = textoOriginalMov;
     }
   };
+  document.getElementById('movCambiarCuenta').onclick = async () => { // 06.83
+    document.getElementById('movMasWrap').classList.remove('abierto');
+    if (!movimientoExistente) return;
+    const ok = await cambiarCuentaMovimiento(contexto.tipo === 'efectivo' ? 'fz_efectivo_mov' : 'fz_bancos_mov', { ...movimientoExistente, business_id: contexto.businessId }, null, { desdeModal: true });
+    if (ok) { modal.classList.remove('show'); if (contexto.onDone) contexto.onDone(); }
+  };
   document.getElementById('deleteMovimiento').onclick = async () => {
     document.getElementById('movMasWrap').classList.remove('abierto');
     if (!movimientoExistente) return;
@@ -19885,6 +19956,7 @@ async function renderMonedaLedger(moneda, businessId, conceptosEfectivo) {
         <button class="btn btn-ghost btn-sm mov-menu-btn" data-id="${r.id}" style="padding:5px 12px;">${(sinClasificarFila||depSinClas||traspasoMal)?'⚠ ⋯':'⋯'}</button>
         <div class="mov-menu-dropdown" data-menu="${r.id}" style="display:none;position:absolute;right:8px;top:100%;background:#fff;border:1px solid var(--line);border-radius:8px;box-shadow:0 4px 16px rgba(0,0,0,.14);z-index:20;min-width:120px;overflow:hidden;">
           <button class="mov-editar" data-id="${r.id}" style="display:block;width:100%;text-align:left;padding:9px 14px;border:none;background:none;cursor:pointer;font-size:13px;">Editar</button>
+          <button class="mov-cambiar-cuenta" data-id="${r.id}" style="display:block;width:100%;text-align:left;padding:9px 14px;border:none;background:none;cursor:pointer;font-size:13px;">Cambiar de cuenta…</button>
           <button class="mov-del" data-id="${r.id}" style="display:block;width:100%;text-align:left;padding:9px 14px;border:none;background:none;cursor:pointer;font-size:13px;color:var(--red);border-top:1px solid var(--line);">Eliminar</button>
         </div>
       </td>
@@ -19940,6 +20012,10 @@ async function renderMonedaLedger(moneda, businessId, conceptosEfectivo) {
     const row = ledger.find(r => r.id === btn.dataset.id);
     if (!row) return;
     openMovimientoModal({ tipo: 'efectivo', businessId, refId: moneda.id, onDone: () => renderMonedaLedger(moneda, businessId, conceptosEfectivo) }, row);
+  }));
+  box.querySelectorAll('.mov-cambiar-cuenta').forEach(btn => btn.addEventListener('click', async () => { // 06.83
+    const row = ledger.find(r => r.id === btn.dataset.id); if (!row) return;
+    await cambiarCuentaMovimiento('fz_efectivo_mov', row, () => renderMonedaLedger(moneda, businessId, conceptosEfectivo));
   }));
   box.querySelectorAll('.mov-del').forEach(btn => {
     btn.addEventListener('click', async () => {
@@ -20303,6 +20379,7 @@ async function renderBancoLedger(cuentaId, businessId, conceptosTarjetas) {
         <button class="btn btn-ghost btn-sm mov-menu-btn" data-id="${m.id}" style="padding:5px 12px;">${(sinClasificarFila||depSinClas||traspasoMal)?'⚠ ⋯':'⋯'}</button>
         <div class="mov-menu-dropdown" data-menu="${m.id}" style="display:none;position:absolute;right:8px;top:100%;background:#fff;border:1px solid var(--line);border-radius:8px;box-shadow:0 4px 16px rgba(0,0,0,.14);z-index:20;min-width:120px;overflow:hidden;">
           <button class="mov-editar" data-id="${m.id}" style="display:block;width:100%;text-align:left;padding:9px 14px;border:none;background:none;cursor:pointer;font-size:13px;">Editar</button>
+          <button class="mov-cambiar-cuenta" data-id="${m.id}" style="display:block;width:100%;text-align:left;padding:9px 14px;border:none;background:none;cursor:pointer;font-size:13px;">Cambiar de cuenta…</button>
           <button class="mov-del" data-id="${m.id}" style="display:block;width:100%;text-align:left;padding:9px 14px;border:none;background:none;cursor:pointer;font-size:13px;color:var(--red);border-top:1px solid var(--line);">Eliminar</button>
         </div>
       </td>
@@ -20359,6 +20436,10 @@ async function renderBancoLedger(cuentaId, businessId, conceptosTarjetas) {
     const row = ledger.find(r => r.id === btn.dataset.id);
     if (!row) return;
     openMovimientoModal({ tipo: 'banco', businessId, refId: cuentaId, onDone: () => renderBancoLedger(cuentaId, businessId, conceptosTarjetas) }, row);
+  }));
+  box.querySelectorAll('.mov-cambiar-cuenta').forEach(btn => btn.addEventListener('click', async () => { // 06.83
+    const row = ledger.find(r => r.id === btn.dataset.id); if (!row) return;
+    await cambiarCuentaMovimiento('fz_bancos_mov', row, () => renderBancoLedger(cuentaId, businessId, conceptosTarjetas));
   }));
   box.querySelectorAll('.mov-del').forEach(btn => {
     btn.addEventListener('click', async () => {
@@ -29846,7 +29927,7 @@ function busquedaPintar(cargandoServidor) {
 // El respaldo anterior por negocio (Excel/JSON) cubre solo 14 de estas tablas; este las cubre todas.
 // ============================================================================================================
 // Versión de la app: se muestra al final de Configuración y va también en index.html como app.js?v=… para que los navegadores (sobre todo el iPhone) bajen la copia nueva en cada entrega.
-const APP_VERSION = '2026-11-06.82';
+const APP_VERSION = '2026-11-06.83';
 // ===== Direcciones propias por pantalla (2026-11-05.3) ============================================================
 // /negocio/pantalla[/subvista][?mes=AAAA-MM]. La dirección se CONSTRUYE del estado de la app y el estado se RESTAURA de la dirección:
 // por eso Regresar/Adelante, recargar y abrir un enlace funcionan sin tocar cada pantalla. Solo se activa en la raíz del sitio.
@@ -30060,7 +30141,7 @@ function normalizarMes(v) {   // acepta 2026-11, 2026-1, 11-2026, 11/2026 → '2
   new MutationObserver((ms) => ms.forEach(m => m.addedNodes.forEach(escanear))).observe(document.body, { childList: true, subtree: true });
 })();
 
-const RESPALDO_TABLAS = [['businesses', ['id']], ['fz_cuentas_mayor', ['id']], ['fz_subcuentas', ['id']], ['fz_polizas', ['id']], ['fz_polizas_lineas', ['id']], ['fz_proveedores_catalogo', ['id']], ['fz_proveedores', ['id']], ['fz_ventas', ['id']], ['fz_conceptos_venta', ['id']], ['fz_conceptos_sistema', ['id']], ['fz_conceptos', ['id']], ['fz_efectivo_monedas', ['id']], ['fz_efectivo_mov', ['id']], ['fz_bancos_cuentas', ['id']], ['fz_bancos_mov', ['id']], ['fz_pl_gastos', ['id']], ['fz_usuarios_autorizados', ['id']], ['fz_usuario_negocios', ['id']], ['fz_auditoria', ['id']], ['fz_adjuntos', ['id']], ['fz_pagos_aplicados', ['id']], ['fz_clientes', ['id']], ['fz_productos_servicios', ['id']], ['fz_folios_contador', ['business_id', 'tipo']], ['fz_facturas_clientes', ['id']], ['fz_facturas_clientes_lineas', ['id']], ['fz_cobros_aplicados', ['id']], ['fz_ordenes_venta', ['id']], ['fz_ordenes_venta_lineas', ['id']], ['fz_conciliaciones_bancarias', ['id']], ['fz_cierres_periodo', ['id']], ['fz_tc_cierre', ['id']], ['fz_tipos_cambio_cierre', ['id']], ['fz_cfdi', ['id']], ['fz_cfdi_bitacora', ['id']], ['fz_activos_fijos', ['id']], ['fz_depreciaciones_generadas', ['id']], ['fz_inpc_valores', ['id']], ['fz_recargos_tasas', ['id']], ['fz_pagos_impuestos', ['id']], ['fz_isr_datos_anuales', ['id']], ['fz_isr_conceptos', ['id']], ['fz_provisiones_fiscales', ['id']], ['fz_iva_realizaciones', ['id']], ['fz_aplicaciones_pago_fiscal', ['id']], ['fz_regimenes_fiscales_negocio', ['id']], ['fz_dias_inhabiles_fiscales', ['id']], ['fz_declaraciones_fiscales', ['id']], ['fz_reglas_vencimiento_impuesto', []], ['fz_calendario_fiscal_validacion', []], ['fz_catalogo_regimenes_fiscales', []], ['fz_papeles_trabajo', ['id']], ['fz_papel_conceptos', ['id']], ['fz_papel_concepto_fuentes', ['id']], ['fz_papel_concepto_accesorios', ['id']], ['fz_papel_historial', ['id']], ['fz_papel_soportes', ['id']], ['fz_mapeo_cuenta_concepto_fiscal', ['id']], ['fz_perdidas_fiscales', ['id']], ['fz_perdidas_fiscales_actualizaciones', ['id']], ['fz_perdidas_fiscales_aplicaciones', ['id']], ['fz_perdidas_fiscales_cierres', ['id']], ['fz_perdidas_fiscales_historial', ['id']], ['fz_perdidas_fiscales_soportes', ['id']], ['fz_ptu_eventos', ['id']], ['fz_ptu_historial', ['id']], ['fz_pagos_por_clasificar', ['id']], ['fz_iva_saldos_favor', ['id']], ['fz_iva_saldos_favor_movimientos', ['id']], ['fz_iva_saldos_favor_devoluciones', ['id']], ['fz_iva_saldo_favor_periodo_activo', ['id']]];
+const RESPALDO_TABLAS = [['businesses', ['id']], ['fz_cuentas_mayor', ['id']], ['fz_subcuentas', ['id']], ['fz_polizas', ['id']], ['fz_polizas_lineas', ['id']], ['fz_proveedores_catalogo', ['id']], ['fz_proveedores', ['id']], ['fz_ventas', ['id']], ['fz_conceptos_venta', ['id']], ['fz_conceptos_sistema', ['id']], ['fz_conceptos', ['id']], ['fz_efectivo_monedas', ['id']], ['fz_efectivo_mov', ['id']], ['fz_bancos_cuentas', ['id']], ['fz_bancos_mov', ['id']], ['fz_pl_gastos', ['id']], ['fz_usuarios_autorizados', ['id']], ['fz_usuario_negocios', ['id']], ['fz_auditoria', ['id']], ['fz_auditoria_eliminados', ['id']], ['fz_adjuntos', ['id']], ['fz_pagos_aplicados', ['id']], ['fz_clientes', ['id']], ['fz_productos_servicios', ['id']], ['fz_folios_contador', ['business_id', 'tipo']], ['fz_facturas_clientes', ['id']], ['fz_facturas_clientes_lineas', ['id']], ['fz_cobros_aplicados', ['id']], ['fz_ordenes_venta', ['id']], ['fz_ordenes_venta_lineas', ['id']], ['fz_conciliaciones_bancarias', ['id']], ['fz_cierres_periodo', ['id']], ['fz_tc_cierre', ['id']], ['fz_tipos_cambio_cierre', ['id']], ['fz_cfdi', ['id']], ['fz_cfdi_bitacora', ['id']], ['fz_activos_fijos', ['id']], ['fz_depreciaciones_generadas', ['id']], ['fz_inpc_valores', ['id']], ['fz_recargos_tasas', ['id']], ['fz_pagos_impuestos', ['id']], ['fz_isr_datos_anuales', ['id']], ['fz_isr_conceptos', ['id']], ['fz_provisiones_fiscales', ['id']], ['fz_iva_realizaciones', ['id']], ['fz_aplicaciones_pago_fiscal', ['id']], ['fz_regimenes_fiscales_negocio', ['id']], ['fz_dias_inhabiles_fiscales', ['id']], ['fz_declaraciones_fiscales', ['id']], ['fz_reglas_vencimiento_impuesto', []], ['fz_calendario_fiscal_validacion', []], ['fz_catalogo_regimenes_fiscales', []], ['fz_papeles_trabajo', ['id']], ['fz_papel_conceptos', ['id']], ['fz_papel_concepto_fuentes', ['id']], ['fz_papel_concepto_accesorios', ['id']], ['fz_papel_historial', ['id']], ['fz_papel_soportes', ['id']], ['fz_mapeo_cuenta_concepto_fiscal', ['id']], ['fz_perdidas_fiscales', ['id']], ['fz_perdidas_fiscales_actualizaciones', ['id']], ['fz_perdidas_fiscales_aplicaciones', ['id']], ['fz_perdidas_fiscales_cierres', ['id']], ['fz_perdidas_fiscales_historial', ['id']], ['fz_perdidas_fiscales_soportes', ['id']], ['fz_ptu_eventos', ['id']], ['fz_ptu_historial', ['id']], ['fz_pagos_por_clasificar', ['id']], ['fz_iva_saldos_favor', ['id']], ['fz_iva_saldos_favor_movimientos', ['id']], ['fz_iva_saldos_favor_devoluciones', ['id']], ['fz_iva_saldo_favor_periodo_activo', ['id']]];
 const RESPALDO_BUCKETS = ['adjuntos', 'cfdi'], RESPALDO_MAX_ARCHIVOS_BYTES = 400 * 1024 * 1024, RESPALDO_AVISO_DIAS = 7;
 function respaldoEstado() { try { return JSON.parse(localStorage.getItem('finanzas_ultimo_respaldo') || 'null'); } catch (_) { return null; } }
 function respaldoDiasDesde(iso) { return Math.floor((Date.now() - new Date(iso).getTime()) / 86400000); }
