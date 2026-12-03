@@ -466,6 +466,54 @@ function confirmarEliminacion(o) {
   });
 }
 
+// ===== 06.82 — Copia de lo que se elimina (solo para VER en Auditoría → «Eliminados»; no restaura nada) =====
+// Se LEE antes de eliminar y se GUARDA después de que la eliminación salió bien. Si falla o la tabla aún no existe (SQL 06.82 sin correr),
+// la eliminación sigue exactamente igual: guardar la copia NUNCA bloquea ni cambia lo que hace la app.
+let ELIM_TABLA_OK = null, ELIM_AVISADO = false;
+async function eliminadoLeer(tabla, registroId, businessId, opts) {
+  if (ELIM_TABLA_OK === false) return null;
+  opts = opts || {};
+  try {
+    const out = { tabla, registro_id: String(registroId), business_id: businessId, datos: {}, detalle: {} };
+    const un = async (t, col, val, ord) => { let q = sb.from(t).select('*').eq(col, val); if (ord) q = q.order(ord, { ascending: true }); const { data } = await q; return data || []; };
+    const { data: fila } = await sb.from(tabla).select('*').eq('id', registroId).maybeSingle();
+    out.datos = fila || (opts.fila || {});
+    const adj = await un('fz_adjuntos', 'registro_id', registroId);
+    out.detalle.adjuntos = adj.filter(a => a.tabla === tabla).map(a => a.archivo_nombre);
+    if (tabla === 'fz_polizas') {
+      out.modulo = 'Pólizas';
+      const ls = await un('fz_polizas_lineas', 'poliza_id', registroId, 'orden');
+      let items = []; try { items = opts.catalogos ? catalogoCuentasUnificado(opts.catalogos) : []; } catch (_) { items = []; }
+      out.detalle.lineas = ls.map(l => ({ cuenta: (items.length ? labelDeLineaPoliza(items, l) : '') || ('' + (l.cuenta_tipo || 'cuenta') + (l.proveedor || l.referencia ? ' — ' + (l.proveedor || l.referencia) : '')), descripcion: l.descripcion || '', referencia: l.referencia || '', cargo: Number(l.cargo) || 0, abono: Number(l.abono) || 0 }));
+      const fp = await un('fz_proveedores', 'origen_poliza_id', registroId);
+      out.detalle.facturasProvision = fp.map(f => ({ proveedor: f.proveedor, factura: f.factura, importe: f.importe, fecha: f.fecha, estatus: f.estatus, pagado: f.importe_pagado }));
+    } else if (tabla === 'fz_proveedores') {
+      out.modulo = 'Proveedores';
+      const pg = await un('fz_pagos_aplicados', 'factura_id', registroId);
+      out.detalle.pagos = pg.map(p => ({ fecha: p.fecha, monto: p.monto, origen: p.origen_tabla === 'fz_bancos_mov' ? 'Bancos' : 'Efectivo' }));
+    } else {
+      out.modulo = tabla === 'fz_bancos_mov' ? 'Bancos' : 'Efectivo';
+      const d = out.datos || {};
+      if (tabla === 'fz_bancos_mov' && d.cuenta_id) { const r = await un('fz_bancos_cuentas', 'id', d.cuenta_id); out.detalle.cuenta = r[0] ? 'Banco — ' + r[0].nombre : ''; }
+      if (tabla === 'fz_efectivo_mov' && d.moneda_id) { const r = await un('fz_efectivo_monedas', 'id', d.moneda_id); out.detalle.cuenta = r[0] ? 'Caja — ' + r[0].nombre : ''; }
+      if (d.subcuenta_id) { const r = await un('fz_subcuentas', 'id', d.subcuenta_id); out.detalle.clasificacion = r[0] ? r[0].nombre : ''; }
+      if (opts.miembros) out.detalle.miembros = opts.miembros.map(m => ({ fecha: m.fecha, descripcion: m.descripcion, concepto: m.concepto, cargos: m.cargos, depositos: m.depositos }));
+      if (opts.pareja) out.detalle.pareja = { fecha: opts.pareja.fecha, descripcion: opts.pareja.descripcion, cargos: opts.pareja.cargos, depositos: opts.pareja.depositos };
+    }
+    return out;
+  } catch (e) { return null; }
+}
+async function eliminadoGuardar(snap, resumen) {
+  if (!snap || ELIM_TABLA_OK === false) return;
+  try {
+    const { error } = await sb.from('fz_auditoria_eliminados').insert({ business_id: snap.business_id, usuario_email: STATE.user?.email || null, tabla: snap.tabla, registro_id: snap.registro_id, modulo: snap.modulo, resumen: resumen || '', datos: snap.datos || {}, detalle: snap.detalle || {} });
+    if (error) {
+      const m = String(error.message || '') + ' ' + String(error.code || '');
+      if (/42P01|PGRST205|does not exist|schema cache|Could not find the table/i.test(m)) ELIM_TABLA_OK = false; // el SQL 06.82 aún no se ha corrido: se ignora en silencio
+      else if (!ELIM_AVISADO) { ELIM_AVISADO = true; toast('Se eliminó, pero no se pudo guardar la copia para Auditoría → Eliminados: ' + error.message, 'error'); }
+    } else ELIM_TABLA_OK = true;
+  } catch (e) { /* nunca bloquea */ }
+}
 async function preguntarAdjuntosAlEliminar(tabla, registroIds, businessId, opts) {
   opts = opts || {};
   const ids = (Array.isArray(registroIds) ? registroIds : [registroIds]).filter(Boolean);
@@ -4434,6 +4482,7 @@ let STATE_ccAltaOcupado = false;
 /* ============================================================
    AUDITORÍA — bitácora de quién crea/edita/elimina qué
    ============================================================ */
+let STATE_audVista = 'bitacora'; // 06.82: 'bitacora' | 'eliminados'
 let STATE_audFiltroTexto = '';
 let STATE_audFiltroUsuario = '';
 let STATE_audFiltroAccion = '';
@@ -14529,11 +14578,87 @@ async function renderNegocios() {
   el.querySelectorAll('.negocio-respaldo-zip').forEach(btn => btn.addEventListener('click', () => abrirRespaldoNegocio(btn.dataset.id, btn.dataset.nombre)));
 }
 
+// ===== 06.82 — Auditoría → «Eliminados»: ver cómo estaba lo que se eliminó (solo lectura) =====
+function auditoriaPestanasHtml(activa) {
+  const t = (id, txt) => `<button type="button" class="btn ${activa === id ? 'btn-gold' : 'btn-ghost'} btn-sm aud-pestana" data-vista="${id}">${txt}</button>`;
+  return `<div style="display:flex;gap:8px;margin-bottom:14px;">${t('bitacora', 'Bitácora')}${t('eliminados', 'Eliminados')}</div>`;
+}
+function auditoriaPestanasLigar(el) {
+  el.querySelectorAll('.aud-pestana').forEach(btn => btn.addEventListener('click', () => { STATE_audVista = btn.dataset.vista; renderAuditoria(); }));
+}
+const ELIM_ETIQUETAS = { fecha: 'Fecha', proveedor: 'Proveedor / Tercero', factura: 'Factura / Folio', importe: 'Importe', importe_pagado: 'Importe pagado', estatus: 'Estatus', fecha_pago: 'Fecha de pago', moneda: 'Moneda', fecha_vencimiento: 'Vencimiento', descripcion: 'Descripción', concepto: 'Concepto', referencia: 'Referencia', cargos: 'Cargos (sale)', depositos: 'Depósitos (entra)', tipo_salida: 'Tipo de salida', tipo_entrada: 'Tipo de entrada', operacion_folio: 'Operación', numero: 'Número' };
+function eliminadoValorTxt(k, v) {
+  if (v == null || v === '') return '';
+  if (typeof v === 'object') return JSON.stringify(v);
+  if (['importe', 'importe_pagado', 'cargos', 'depositos'].includes(k)) return fmt(Number(v) || 0);
+  if (/fecha/.test(k)) return String(v).slice(0, 10);
+  return String(v);
+}
+function eliminadoFichaHtml(r) {
+  const d = r.datos || {}, det = r.detalle || {};
+  const campos = (ks) => ks.filter(k => d[k] != null && d[k] !== '' && !(['cargos', 'depositos', 'importe_pagado'].includes(k) && Number(d[k]) === 0)).map(k => `<tr><td style="color:var(--muted);padding:3px 14px 3px 0;white-space:nowrap;">${escHtml(ELIM_ETIQUETAS[k] || k)}</td><td><strong>${escHtml(eliminadoValorTxt(k, d[k]))}</strong></td></tr>`).join('');
+  let cuerpo = '';
+  if (r.tabla === 'fz_polizas') {
+    const ls = det.lineas || [], tc = ls.reduce((a, l) => a + (Number(l.cargo) || 0), 0), ta = ls.reduce((a, l) => a + (Number(l.abono) || 0), 0);
+    cuerpo = `<table style="font-size:13px;margin-bottom:8px;">${campos(['numero', 'fecha', 'concepto'])}</table>
+      <div class="table-wrap"><table><thead><tr><th>Cuenta contable</th><th>Descripción</th><th class="num">Cargo</th><th class="num">Abono</th></tr></thead><tbody>
+      ${ls.map(l => `<tr><td>${escHtml(l.cuenta || '')}${l.referencia ? `<br><span style="font-size:11.5px;color:var(--muted);">Ref.: ${escHtml(l.referencia)}</span>` : ''}</td><td>${escHtml(l.descripcion || '')}</td><td class="num">${l.cargo ? fmt(l.cargo) : ''}</td><td class="num">${l.abono ? fmt(l.abono) : ''}</td></tr>`).join('') || '<tr><td colspan="4" class="empty">Sin líneas guardadas.</td></tr>'}
+      </tbody><tfoot><tr><td colspan="2"><strong>Totales</strong></td><td class="num"><strong>${fmt(tc)}</strong></td><td class="num"><strong>${fmt(ta)}</strong></td></tr></tfoot></table></div>
+      <p style="font-size:12.5px;margin:6px 0;">Diferencia: <strong>${fmt(Math.round((tc - ta) * 100) / 100)}</strong> ${Math.abs(tc - ta) < 0.005 ? '(cuadrada)' : '(descuadrada)'}</p>
+      ${(det.facturasProvision || []).length ? `<p style="font-size:12.5px;margin:10px 0 4px;"><strong>Facturas de provisión que se eliminaron junto con la póliza:</strong></p><ul style="font-size:12.5px;margin:0 0 0 18px;">${det.facturasProvision.map(f => `<li>${escHtml(f.proveedor || '')} · factura ${escHtml(f.factura || 's/f')} · ${fmt(Number(f.importe) || 0)} · ${escHtml(f.estatus || '')}</li>`).join('')}</ul>` : ''}`;
+  } else if (r.tabla === 'fz_proveedores') {
+    cuerpo = `<table style="font-size:13px;margin-bottom:8px;">${campos(['proveedor', 'factura', 'fecha', 'importe', 'moneda', 'estatus', 'importe_pagado', 'fecha_pago', 'fecha_vencimiento'])}</table>
+      ${(det.pagos || []).length ? `<p style="font-size:12.5px;margin:10px 0 4px;"><strong>Pagos que tenía aplicados:</strong></p><ul style="font-size:12.5px;margin:0 0 0 18px;">${det.pagos.map(p => `<li>${escHtml(String(p.fecha || '').slice(0, 10))} · ${fmt(Number(p.monto) || 0)} · ${escHtml(p.origen || '')}</li>`).join('')}</ul>` : ''}`;
+  } else {
+    cuerpo = `<table style="font-size:13px;margin-bottom:8px;">${det.cuenta ? `<tr><td style="color:var(--muted);padding:3px 14px 3px 0;">Cuenta</td><td><strong>${escHtml(det.cuenta)}</strong></td></tr>` : ''}${campos(['fecha', 'proveedor', 'descripcion', 'concepto', 'factura', 'referencia', 'cargos', 'depositos', 'tipo_salida', 'tipo_entrada', 'operacion_folio'])}${det.clasificacion ? `<tr><td style="color:var(--muted);padding:3px 14px 3px 0;">Clasificación</td><td><strong>${escHtml(det.clasificacion)}</strong></td></tr>` : ''}</table>
+      ${(det.miembros || []).length > 1 ? `<p style="font-size:12.5px;margin:10px 0 4px;"><strong>Conceptos del gasto (se eliminaron todos):</strong></p><ul style="font-size:12.5px;margin:0 0 0 18px;">${det.miembros.map(m => `<li>${escHtml(m.concepto || m.descripcion || '')} · ${fmt(Number(m.cargos) || Number(m.depositos) || 0)}</li>`).join('')}</ul>` : ''}
+      ${det.pareja ? `<p style="font-size:12.5px;margin:10px 0 4px;"><strong>Era un traspaso. Su otro movimiento (también eliminado):</strong> ${escHtml(String(det.pareja.fecha || '').slice(0, 10))} · ${escHtml(det.pareja.descripcion || '')} · ${fmt(Number(det.pareja.cargos) || Number(det.pareja.depositos) || 0)}</p>` : ''}`;
+  }
+  const adj = (det.adjuntos || []).length ? `<p style="font-size:12.5px;margin:10px 0 4px;"><strong>Archivos adjuntos que tenía:</strong> ${det.adjuntos.map(escHtml).join(', ')}</p>` : '';
+  const tecnico = Object.keys(d).filter(k => d[k] != null && d[k] !== '').map(k => `<tr><td style="color:var(--muted);padding:2px 12px 2px 0;font-size:11.5px;">${escHtml(k)}</td><td style="font-size:11.5px;word-break:break-all;">${escHtml(typeof d[k] === 'object' ? JSON.stringify(d[k]) : String(d[k]))}</td></tr>`).join('');
+  return `<p style="font-size:12.5px;color:var(--muted);margin:0 0 10px;">Eliminado por <strong>${escHtml(r.usuario_email || '—')}</strong> el ${escHtml(new Date(r.created_at).toLocaleString('es-MX', { dateStyle: 'medium', timeStyle: 'short' }).replace(/\.$/, ''))}. Vista de solo lectura: esto no restaura nada.</p>${cuerpo}${adj}
+    <details style="margin-top:12px;"><summary style="font-size:12px;color:var(--muted);cursor:pointer;">Datos completos del registro (técnico)</summary><table style="margin-top:6px;">${tecnico}</table></details>`;
+}
+async function renderAuditoriaEliminados(el, b) {
+  const { data, error } = await sb.from('fz_auditoria_eliminados').select('*').eq('business_id', b.id).order('created_at', { ascending: false }).limit(300);
+  let cuerpo;
+  if (error) {
+    const falta = /42P01|PGRST205|does not exist|schema cache|Could not find the table/i.test(String(error.message || '') + ' ' + String(error.code || ''));
+    cuerpo = `<div class="empty">${falta ? 'La copia de lo eliminado aún no está activada (falta correr el SQL de la 06.82 en Supabase).' : 'Error: ' + escHtml(error.message)}</div>`;
+  } else {
+    const texto = STATE_audFiltroTexto.trim().toLowerCase();
+    const filas = (data || []).filter(r => !texto || (r.resumen || '').toLowerCase().includes(texto) || (r.modulo || '').toLowerCase().includes(texto) || (r.usuario_email || '').toLowerCase().includes(texto));
+    window.__eliminadosFilas = filas;
+    cuerpo = `<div class="field" style="max-width:340px;"><label>Buscar</label><input type="text" id="audBuscarElim" placeholder="Ej. póliza, factura, usuario…" value="${escAttr(STATE_audFiltroTexto)}"></div>
+      <div class="table-wrap"><table><thead><tr><th>Fecha y hora</th><th>Usuario</th><th>Módulo</th><th>Lo que se eliminó</th><th></th></tr></thead><tbody>
+      ${filas.length ? filas.map((r, i) => `<tr><td>${escHtml(new Date(r.created_at).toLocaleString('es-MX', { dateStyle: 'short', timeStyle: 'short' }))}</td><td>${escHtml(r.usuario_email || '—')}</td><td>${escHtml(r.modulo)}</td><td>${escHtml(r.resumen || '')}</td><td><button class="btn btn-ghost btn-sm elim-ver" data-i="${i}">Ver</button></td></tr>`).join('') : '<tr><td colspan="5" class="empty">Aún no hay copias. Desde que se active, aquí aparece cada póliza, movimiento de Bancos o Efectivo y factura de proveedor que se elimine.</td></tr>'}
+      </tbody></table></div>`;
+  }
+  el.innerHTML = `${auditoriaPestanasHtml('eliminados')}<div class="card"><div class="card-head"><h3>Eliminados — ${escHtml(b.name)}</h3></div>
+    <p style="font-size:11.5px;color:var(--muted);margin-bottom:12px;">Copia de cómo estaba cada registro cuando se eliminó, para consultarlo. Solo se ve; no se puede restaurar desde aquí. Solo aparecen los eliminados desde que se activó esta función.</p>${cuerpo}</div>`;
+  agregarBotonVolverConfig(el);
+  auditoriaPestanasLigar(el);
+  const bq = document.getElementById('audBuscarElim');
+  if (bq) bq.addEventListener('input', (e) => { STATE_audFiltroTexto = e.target.value; renderAuditoria(); });
+  el.querySelectorAll('.elim-ver').forEach(btn => btn.addEventListener('click', () => {
+    const r = (window.__eliminadosFilas || [])[Number(btn.dataset.i)]; if (!r) return;
+    const bg = document.createElement('div'); bg.className = 'modal-bg show'; bg.style.zIndex = '400';
+    bg.innerHTML = `<div class="modal" style="width:min(760px,94vw);max-height:90vh;overflow:auto;"><h3>${escHtml({ 'Pólizas': 'Póliza eliminada', 'Proveedores': 'Factura de proveedor eliminada', 'Bancos': 'Movimiento de Bancos eliminado', 'Efectivo': 'Movimiento de Efectivo eliminado' }[r.modulo] || (r.modulo + ' eliminado'))}</h3><p style="font-size:13px;margin:4px 0 12px;"><strong>${escHtml(r.resumen || '')}</strong></p>${eliminadoFichaHtml(r)}<div class="modal-actions"><button class="btn btn-ghost" id="elimVerCerrar" style="width:100%;">Cerrar</button></div></div>`;
+    document.body.appendChild(bg);
+    const cerrar = () => { document.removeEventListener('keydown', onKey, true); bg.remove(); };
+    const onKey = (ev) => { if (ev.key === 'Escape') { ev.stopPropagation(); cerrar(); } };
+    document.addEventListener('keydown', onKey, true);
+    bg.querySelector('#elimVerCerrar').addEventListener('click', cerrar);
+    bg.addEventListener('click', (ev) => { if (ev.target === bg) cerrar(); });
+  }));
+}
+
 async function renderAuditoria() {
   const el = document.getElementById('sec-auditoria');
   const b = biz();
   if (!b) { el.innerHTML = `<div class="empty">Selecciona un negocio.</div>`; return; }
   const scrollY = window.scrollY;
+  if (STATE_audVista === 'eliminados') { await renderAuditoriaEliminados(el, b); window.scrollTo(0, scrollY); return; }
 
   const { data, error } = await sb.from('fz_auditoria').select('*').eq('business_id', b.id).order('created_at', { ascending: false }).limit(500);
   if (error) { el.innerHTML = `<div class="empty">Error: ${escHtml(error.message)}</div>`; return; }
@@ -14551,6 +14676,7 @@ async function renderAuditoria() {
   const ACCION_LABEL = { crear: 'Creó', editar: 'Editó', eliminar: 'Eliminó' };
 
   el.innerHTML = `
+    ${auditoriaPestanasHtml('bitacora')}
     <div class="kpi-grid">
       <div class="kpi"><div class="label">Registros (últimos 500)</div><div class="value">${todos.length}</div></div>
       <div class="kpi"><div class="label">Creaciones</div><div class="value num green">${todos.filter(a=>a.accion==='crear').length}</div></div>
@@ -14599,6 +14725,7 @@ async function renderAuditoria() {
     </div>
   `;
   agregarBotonVolverConfig(el);
+  auditoriaPestanasLigar(el);
 
   document.getElementById('audBuscar').addEventListener('input', (e) => { STATE_audFiltroTexto = e.target.value; renderAuditoria(); });
   document.getElementById('audUsuario').addEventListener('change', (e) => { STATE_audFiltroUsuario = e.target.value; renderAuditoria(); });
@@ -17369,10 +17496,12 @@ async function confirmarYEliminarMovimiento(table, row, onDone) {
       for (const m of miembros) { if (await bloqueadoPorCierre(row.business_id, m.fecha)) return; }
       const dAdjG = await preguntarAdjuntosAlEliminar(table, miembros.map(m => m.id), row.business_id); // 06.79
       if (dAdjG.accion === 'cancelar') return;
+      const snapG = await eliminadoLeer(table, row.id, row.business_id, { miembros, fila: row }); // 06.82
       const { error: eG } = await sb.from(table).delete().in('id', miembros.map(m => m.id));
       if (eG) { toast('No se pudo eliminar el gasto: ' + eG.message, 'error'); return; }
       await adjuntosEliminarDespues(dAdjG); // 06.79
       registrarAuditoria(row.business_id, 'eliminar', table === 'fz_bancos_mov' ? 'Bancos' : 'Efectivo', `Gasto de ${miembros.length} conceptos ${row.fecha} · ${row.descripcion||row.proveedor||''} · ${fmt(totalGrupo)}`);
+      await eliminadoGuardar(snapG, `Gasto de ${miembros.length} conceptos ${row.fecha} · ${row.descripcion||row.proveedor||''} · ${fmt(totalGrupo)}`); // 06.82
       onDone();
       return;
     }
@@ -17389,6 +17518,7 @@ async function confirmarYEliminarMovimiento(table, row, onDone) {
   }
   // 06.79 — si el movimiento tiene archivos adjuntos, se pregunta qué hacer con ellos (antes de revertir o borrar nada)
   const dAdjM = await preguntarAdjuntosAlEliminar(table, row.id, row.business_id);
+  let snapM = null; // 06.82 — copia del movimiento tal como estaba (se guarda solo si la eliminación sale bien)
   if (dAdjM.accion === 'cancelar') return;
   // Traspasos: UNA operación = DOS patas (cargo y abono) ligadas por traspaso_id. Se borra SIEMPRE la operación completa.
   let parejaTraspaso = null;
@@ -17415,6 +17545,7 @@ async function confirmarYEliminarMovimiento(table, row, onDone) {
     }
   }
 
+  snapM = await eliminadoLeer(table, row.id, row.business_id, { fila: row, pareja: parejaTraspaso && parejaTraspaso.fila }); // 06.82 (antes de revertir pagos o borrar)
   // Punto C: si este movimiento generó un crédito a favor (sobrante de pago) y ese crédito YA fue
   // utilizado en otra operación posterior, bloquear la eliminación completa — borrarlo rompería
   // esa otra operación. Se revisa ANTES de pedir cualquier otra confirmación.
@@ -17480,6 +17611,7 @@ async function confirmarYEliminarMovimiento(table, row, onDone) {
   await adjuntosEliminarDespues(dAdjM); // 06.79
   const modulo = table === 'fz_bancos_mov' ? 'Bancos' : 'Efectivo';
   const monto = Number(row.cargos) > 0 ? Number(row.cargos) : Number(row.depositos) || 0;
+  await eliminadoGuardar(snapM, `Movimiento ${row.fecha} · ${row.descripcion||row.proveedor||''} · ${fmt(monto)}${row.operacion_folio ? ' · operación ' + row.operacion_folio : ''}`); // 06.82
   registrarAuditoria(row.business_id, 'eliminar', modulo, `Movimiento ${row.fecha} · ${row.descripcion||row.proveedor||''} · ${fmt(monto)}${row.operacion_folio ? ' · operación ' + row.operacion_folio : ''}${idsAfectados.length?' (revirtió '+idsAfectados.length+' factura(s) de proveedor)':''}${idsAfectadosCliente.length?' (revirtió '+idsAfectadosCliente.length+' factura(s) de cliente)':''}${creditoLigado?' (eliminó crédito a favor por '+fmt(-creditoLigado.importe)+' generado por este mismo movimiento)':''}${parejaTraspaso?' (eliminó también el otro movimiento del traspaso)':''}`);
   onDone();
 }
@@ -22487,6 +22619,7 @@ async function eliminarFacturaProveedorConCascada(facturaId, businessId) {
     }
   }
   if (!confirm('¿Eliminar esta factura? Esta acción no se puede deshacer.')) return { ok: false, cancelado: true };
+  const snapElim = await eliminadoLeer('fz_proveedores', facturaId, businessId); // 06.82
   // 06.79 — si tiene archivos adjuntos, se pregunta qué hacer con ellos (antes de tocar nada)
   const dAdj = await preguntarAdjuntosAlEliminar('fz_proveedores', facturaId, businessId, { importe: info.importe });
   if (dAdj.accion === 'cancelar') return { ok: false, cancelado: true };
@@ -22505,6 +22638,7 @@ async function eliminarFacturaProveedorConCascada(facturaId, businessId) {
   const { error } = await sb.from('fz_proveedores').delete().eq('id', facturaId);
   if (error) { toast('No se pudo eliminar: ' + error.message, 'error'); return { ok: false }; }
   registrarAuditoria(businessId, 'eliminar', 'Proveedores', `${info.proveedor||'(sin proveedor)'} · factura ${info.factura||'s/f'} · ${fmt(info.importe||0)}`);
+  await eliminadoGuardar(snapElim, `${info.proveedor||'(sin proveedor)'} · factura ${info.factura||'s/f'} · ${fmt(info.importe||0)}`); // 06.82
   await adjuntosEliminarDespues(dAdj); // 06.79
   return { ok: true };
 }
@@ -29712,7 +29846,7 @@ function busquedaPintar(cargandoServidor) {
 // El respaldo anterior por negocio (Excel/JSON) cubre solo 14 de estas tablas; este las cubre todas.
 // ============================================================================================================
 // Versión de la app: se muestra al final de Configuración y va también en index.html como app.js?v=… para que los navegadores (sobre todo el iPhone) bajen la copia nueva en cada entrega.
-const APP_VERSION = '2026-11-06.81';
+const APP_VERSION = '2026-11-06.82';
 // ===== Direcciones propias por pantalla (2026-11-05.3) ============================================================
 // /negocio/pantalla[/subvista][?mes=AAAA-MM]. La dirección se CONSTRUYE del estado de la app y el estado se RESTAURA de la dirección:
 // por eso Regresar/Adelante, recargar y abrir un enlace funcionan sin tocar cada pantalla. Solo se activa en la raíz del sitio.
@@ -32292,6 +32426,7 @@ function wireBorradorPolizaHandlers(wrap) {
       });
       if (!okP) return;
     }
+    const snapP = await eliminadoLeer('fz_polizas', p.id, businessId, { catalogos: STATE_polizaBorrador.catalogos, fila: p }); // 06.82
     if (await bloqueadoPorCierre(businessId, p.fecha)) return;
     const dAdjP = await preguntarAdjuntosAlEliminar('fz_polizas', p.id, businessId); // 06.79
     if (dAdjP.accion === 'cancelar') return;
@@ -32313,7 +32448,7 @@ function wireBorradorPolizaHandlers(wrap) {
     }
 
     const { error: errPolDel } = await sb.from('fz_polizas').delete().eq('id', p.id);
-    if (!errPolDel) await adjuntosEliminarDespues(dAdjP); // 06.79
+    if (!errPolDel) { await adjuntosEliminarDespues(dAdjP); await eliminadoGuardar(snapP, `Póliza #${p.numero ?? '—'} (${p.fecha || ''}) — ${p.concepto || 'sin concepto'}`); } // 06.79 / 06.82
     for (const facturaId of [...new Set(facturasVinculadas)]) await sincronizarPagoDesdePolizas(businessId, facturaId);
     for (const facturaId of [...new Set(facturasClienteVinculadas)]) await sincronizarCobroDesdePolizas(businessId, facturaId);
     registrarAuditoria(businessId, 'eliminar', 'Pólizas', `Póliza #${p.numero ?? '—'} (${p.fecha || ''}) — ${p.concepto || 'sin concepto'}`);
