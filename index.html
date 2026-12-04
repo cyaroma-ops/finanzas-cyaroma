@@ -264,6 +264,7 @@ h1,h2,h3,.serif{font-family:'Cormorant Garamond',serif;}
 .cc-menu button{display:block;width:100%;text-align:left;border:none;background:none;padding:8px 10px;border-radius:7px;font:13px Inter,sans-serif;color:var(--navy-1);cursor:pointer;}
 .cc-menu button:hover,.cc-menu button:focus-visible{background:#eef3fb;outline:none;}
 .cc-menu .row-del{color:#c0392b;border-top:1px solid var(--line);border-radius:0 0 7px 7px;margin-top:3px;}
+#concTablaWrap thead th{position:sticky;top:0;z-index:2;box-shadow:0 1px 0 var(--line);}
 .eliminar-mas{position:relative;display:inline-block;}
 .eliminar-mas-btn{width:30px;height:28px;border:1px solid var(--line);border-radius:7px;background:#fff;color:var(--muted);font:700 16px/1 Inter,sans-serif;cursor:pointer;letter-spacing:1px;}
 .eliminar-mas-btn:hover,.eliminar-mas.abierto .eliminar-mas-btn{background:#eef3fb;color:var(--navy-1);}
@@ -3595,7 +3596,7 @@ Transacciones recurrentes
 
 <!-- Modal: Conciliación bancaria -->
 <div class="modal-bg" id="modalConciliacion">
-  <div class="modal" style="width:min(760px,97vw);max-height:92vh;overflow-y:auto;">
+  <div class="modal" id="modalConciliacionCaja" style="width:min(1280px,97vw);max-height:95vh;overflow-y:auto;">
     <h3>Conciliación bancaria</h3>
     <p style="font-size:12px;color:var(--muted);margin-bottom:14px;">Compara tu registro contra el estado de cuenta real del banco. Marca los movimientos que ya aparecen ahí — lo que quede sin marcar es lo pendiente de reflejarse (cheques en tránsito, depósitos no procesados, etc.).</p>
     <div class="grid-2">
@@ -3609,7 +3610,7 @@ Transacciones recurrentes
       </div>
     </div>
     <div id="concResumen" style="background:#f7f9fc;border-radius:8px;padding:12px 14px;margin:10px 0 14px;font-size:13px;"></div>
-    <div class="table-wrap" style="max-height:320px;overflow-y:auto;">
+    <div class="table-wrap" id="concTablaWrap" style="max-height:calc(95vh - 380px);min-height:260px;overflow-y:auto;">
       <table>
         <thead><tr><th style="width:36px;"><input type="checkbox" id="concMarcarTodos"></th><th>Fecha</th><th>Descripción</th><th>Depósitos</th><th>Cargos</th></tr></thead>
         <tbody id="concLista"></tbody>
@@ -4147,7 +4148,7 @@ Transacciones recurrentes
 </div>
 
 <script src="/config.js"></script>
-<script src="/app.js?v=2026-11-06.83"></script>
+<script src="/app.js?v=2026-11-06.84"></script>
 <div id="alertasPanel" class="alertas-panel" role="dialog" aria-label="Alertas de la Revisión de consistencia" hidden></div>
 </body>
 </html>
