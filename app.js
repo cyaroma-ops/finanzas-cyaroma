@@ -2952,10 +2952,10 @@ function conceptosParaMoneda(moneda, conceptosEfectivo) {
 async function computeMonedaSaldo(businessId, moneda, conceptosEfectivo, hastaFecha) {
   const concepts = conceptosParaMoneda(moneda, conceptosEfectivo);
   const [ventasQ, movsQ, polizaLineas, materializadosQ] = await Promise.all([
-    concepts.length ? sb.from('fz_ventas').select('id,recon_data,fecha').eq('business_id', businessId) : Promise.resolve({ data: [] }),
-    sb.from('fz_efectivo_mov').select('depositos,cargos,fecha').eq('moneda_id', moneda.id),
+    concepts.length ? fetchTodasLasPaginas(() => sb.from('fz_ventas').select('id,recon_data,fecha').eq('business_id', businessId).order('id')) : Promise.resolve({ data: [] }),
+    fetchTodasLasPaginas(() => sb.from('fz_efectivo_mov').select('depositos,cargos,fecha').eq('moneda_id', moneda.id).order('id')),
     getPolizaLineasParaCuenta(businessId, 'efectivo', moneda.id, hastaFecha),
-    sb.from('fz_efectivo_mov').select('venta_id,concepto_venta_id').eq('moneda_id', moneda.id).not('venta_id', 'is', null),
+    fetchTodasLasPaginas(() => sb.from('fz_efectivo_mov').select('venta_id,concepto_venta_id').eq('moneda_id', moneda.id).not('venta_id', 'is', null).order('id')),
   ]);
   const yaMaterializados = new Set((materializadosQ.data||[]).map(m => m.venta_id+':'+m.concepto_venta_id));
   let autoDepositos = 0;
@@ -3002,10 +3002,10 @@ function conceptosParaBanco(cuenta, conceptosTarjetas) {
 async function computeBancoSaldo(businessId, cuenta, conceptosTarjetas, hastaFecha) {
   const concepts = conceptosParaBanco(cuenta, conceptosTarjetas);
   const [ventasQ, movsQ, polizaLineas, materializadosQ] = await Promise.all([
-    concepts.length ? sb.from('fz_ventas').select('id,recon_data,fecha').eq('business_id', businessId) : Promise.resolve({ data: [] }),
-    sb.from('fz_bancos_mov').select('depositos,cargos,fecha').eq('cuenta_id', cuenta.id),
+    concepts.length ? fetchTodasLasPaginas(() => sb.from('fz_ventas').select('id,recon_data,fecha').eq('business_id', businessId).order('id')) : Promise.resolve({ data: [] }),
+    fetchTodasLasPaginas(() => sb.from('fz_bancos_mov').select('depositos,cargos,fecha').eq('cuenta_id', cuenta.id).order('id')),
     getPolizaLineasParaCuenta(businessId, 'banco', cuenta.id, hastaFecha),
-    sb.from('fz_bancos_mov').select('venta_id,concepto_venta_id').eq('cuenta_id', cuenta.id).not('venta_id', 'is', null),
+    fetchTodasLasPaginas(() => sb.from('fz_bancos_mov').select('venta_id,concepto_venta_id').eq('cuenta_id', cuenta.id).not('venta_id', 'is', null).order('id')),
   ]);
   const yaMaterializados = new Set((materializadosQ.data||[]).map(m => m.venta_id+':'+m.concepto_venta_id));
   let autoDepositos = 0;
@@ -3025,8 +3025,8 @@ async function getBancoLedgerRows(businessId, cuenta, conceptosTarjetas, mesFilt
   const autoRows = [];
   if (concepts.length && ventasAfectaFueraDeSuRegistro(businessId)) {
     const [{ data: ventas }, { data: materializados }] = await Promise.all([
-      sb.from('fz_ventas').select('id,fecha,recon_data').eq('business_id', businessId).order('fecha'),
-      sb.from('fz_bancos_mov').select('venta_id,concepto_venta_id').eq('cuenta_id', cuenta.id).not('venta_id', 'is', null),
+      fetchTodasLasPaginas(() => sb.from('fz_ventas').select('id,fecha,recon_data').eq('business_id', businessId).order('fecha').order('id')),
+      fetchTodasLasPaginas(() => sb.from('fz_bancos_mov').select('venta_id,concepto_venta_id').eq('cuenta_id', cuenta.id).not('venta_id', 'is', null).order('id')),
     ]);
     const yaMaterializados = new Set((materializados||[]).map(m => m.venta_id+':'+m.concepto_venta_id));
     (ventas || []).forEach(v => {
@@ -3043,7 +3043,7 @@ async function getBancoLedgerRows(businessId, cuenta, conceptosTarjetas, mesFilt
   polizaLineas.forEach(l => {
     autoRows.push({ tipoDoc: 'poliza', numeroPoliza: l.poliza.numero, terceroLinea: l.proveedor || '', conceptoLinea: l.descripcion || l.poliza.concepto || '', facturaLinea: l.referencia || '', provFacId: l.proveedor_factura_id || null, cliFacId: l.cliente_factura_id || null, id: 'poliza-' + l.id, fecha: l.poliza.fecha, descripcion: `Póliza #${l.poliza.numero ?? ''} — ${l.descripcion || l.poliza.concepto || ''}`, concepto: 'Póliza de diario', cargos: Number(l.abono) || 0, depositos: Number(l.cargo) || 0, auto: true });
   });
-  const { data: movs } = await sb.from('fz_bancos_mov').select('*').eq('cuenta_id', cuenta.id).order('fecha').order('created_at');
+  const { data: movs } = await fetchTodasLasPaginas(() => sb.from('fz_bancos_mov').select('*').eq('cuenta_id', cuenta.id).order('fecha').order('created_at').order('id'));
   const manualRows = (movs || []).map(m => ({ ...m, auto: false }));
   const todas = [...autoRows, ...manualRows].sort((a, b) => a.fecha.localeCompare(b.fecha) || (a.created_at||'').localeCompare(b.created_at||''));
   if (!mesFiltro) return todas;
@@ -19748,8 +19748,8 @@ async function getMonedaLedgerRows(businessId, moneda, conceptosEfectivo, mesFil
   const autoRows = [];
   if (concepts.length && ventasAfectaFueraDeSuRegistro(businessId)) {
     const [{ data: ventas }, { data: materializados }] = await Promise.all([
-      sb.from('fz_ventas').select('id,fecha,recon_data').eq('business_id', businessId).order('fecha'),
-      sb.from('fz_efectivo_mov').select('venta_id,concepto_venta_id').eq('moneda_id', moneda.id).not('venta_id', 'is', null),
+      fetchTodasLasPaginas(() => sb.from('fz_ventas').select('id,fecha,recon_data').eq('business_id', businessId).order('fecha').order('id')),
+      fetchTodasLasPaginas(() => sb.from('fz_efectivo_mov').select('venta_id,concepto_venta_id').eq('moneda_id', moneda.id).not('venta_id', 'is', null).order('id')),
     ]);
     const yaMaterializados = new Set((materializados||[]).map(m => m.venta_id+':'+m.concepto_venta_id));
     (ventas || []).forEach(v => {
@@ -19766,7 +19766,7 @@ async function getMonedaLedgerRows(businessId, moneda, conceptosEfectivo, mesFil
   polizaLineas.forEach(l => {
     autoRows.push({ tipoDoc: 'poliza', numeroPoliza: l.poliza.numero, terceroLinea: l.proveedor || '', conceptoLinea: l.descripcion || l.poliza.concepto || '', facturaLinea: l.referencia || '', provFacId: l.proveedor_factura_id || null, cliFacId: l.cliente_factura_id || null, id: 'poliza-' + l.id, fecha: l.poliza.fecha, proveedor: 'Póliza de diario', descripcion: `Póliza #${l.poliza.numero ?? ''} — ${l.descripcion || l.poliza.concepto || ''}`, factura: '', cargos: Number(l.abono) || 0, depositos: Number(l.cargo) || 0, auto: true });
   });
-  const { data: movs } = await sb.from('fz_efectivo_mov').select('*').eq('moneda_id', moneda.id).order('fecha').order('created_at');
+  const { data: movs } = await fetchTodasLasPaginas(() => sb.from('fz_efectivo_mov').select('*').eq('moneda_id', moneda.id).order('fecha').order('created_at').order('id'));
   const manualRows = (movs || []).map(m => ({ ...m, auto: false }));
   const todas = [...autoRows, ...manualRows].sort((a, b) => a.fecha.localeCompare(b.fecha) || (a.created_at||'').localeCompare(b.created_at||''));
   if (!mesFiltro) return todas;
@@ -24526,10 +24526,14 @@ async function getPolizasLineasPeriodo(businessId, periodo) {
 }
 
 async function getPolizaLineasParaCuenta(businessId, tipo, refId, hastaFecha) {
-  const { data: lineas } = await sb.from('fz_polizas_lineas').select('*').eq('business_id', businessId).eq('cuenta_tipo', tipo).eq('cuenta_ref_id', refId);
+  const { data: lineas } = await fetchTodasLasPaginas(() => sb.from('fz_polizas_lineas').select('*').eq('business_id', businessId).eq('cuenta_tipo', tipo).eq('cuenta_ref_id', refId).order('id'));
   if (!lineas || !lineas.length) return [];
   const polizaIds = [...new Set(lineas.map(l => l.poliza_id))];
-  const { data: polizas } = await sb.from('fz_polizas').select('id,fecha,concepto,numero').in('id', polizaIds);
+  const polizas = [];
+  for (let i = 0; i < polizaIds.length; i += 100) { // por bloques de 100 ids: una lista larga en la dirección de la consulta puede rechazarse
+    const { data } = await sb.from('fz_polizas').select('id,fecha,concepto,numero').in('id', polizaIds.slice(i, i + 100));
+    polizas.push(...(data || []));
+  }
   const polizaMap = Object.fromEntries((polizas || []).map(p => [p.id, p]));
   return lineas.map(l => ({ ...l, poliza: polizaMap[l.poliza_id] })).filter(l => l.poliza && (!hastaFecha || l.poliza.fecha <= hastaFecha));
 }
@@ -30085,7 +30089,7 @@ function busquedaPintar(cargandoServidor) {
 // El respaldo anterior por negocio (Excel/JSON) cubre solo 14 de estas tablas; este las cubre todas.
 // ============================================================================================================
 // Versión de la app: se muestra al final de Configuración y va también en index.html como app.js?v=… para que los navegadores (sobre todo el iPhone) bajen la copia nueva en cada entrega.
-const APP_VERSION = '2026-11-06.85';
+const APP_VERSION = '2026-11-06.86';
 // ===== Direcciones propias por pantalla (2026-11-05.3) ============================================================
 // /negocio/pantalla[/subvista][?mes=AAAA-MM]. La dirección se CONSTRUYE del estado de la app y el estado se RESTAURA de la dirección:
 // por eso Regresar/Adelante, recargar y abrir un enlace funcionan sin tocar cada pantalla. Solo se activa en la raíz del sitio.
