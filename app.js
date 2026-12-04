@@ -21980,8 +21980,8 @@ async function conciliacionCargarLibro(businessId, cuenta, conceptosTarjetas) {
       if (error) throw new Error(error.message || 'No se pudieron leer las pólizas');
       (data || []).forEach(p => { polizaMap[p.id] = p; });
     }
-    lineas.forEach(l => {
-      const p = polizaMap[l.poliza_id]; if (!p) return;
+    lineas.map(l => ({ ...l, poliza: polizaMap[l.poliza_id] })).filter(l => l.poliza).sort(ordenLineasPoliza).forEach(l => {
+      const p = l.poliza;
       filas.push({ id: 'poliza-' + l.id, kind: 'poliza', tipoDoc: 'poliza', numeroPoliza: p.numero, terceroLinea: l.proveedor || '', conceptoLinea: l.descripcion || p.concepto || '', fecha: p.fecha, descripcion: `Póliza #${p.numero ?? ''} — ${l.descripcion || p.concepto || ''}`, concepto: 'Póliza de diario', cargos: Number(l.abono) || 0, depositos: Number(l.cargo) || 0, auto: true });
     });
   }
@@ -22035,8 +22035,12 @@ async function abrirModalConciliacion(cuentaId, businessId, onDone) {
     const html = filas.map(f => {
       const m = f.m;
       corrido += f.monto;
-      const tercero = m.tipoDoc === 'poliza' ? (m.terceroLinea || '') : (m.kind === 'venta' ? '' : (m.proveedor || ''));
-      const concepto = m.tipoDoc === 'poliza' ? (m.conceptoLinea || '') : (m.kind === 'venta' ? (m.descripcion || '') : ((m.concepto || m.descripcion || '') + (m.gasto_detalle ? ' — ' + m.gasto_detalle : '')));
+      const terceroCrudo = m.tipoDoc === 'poliza' ? (m.terceroLinea || '') : (m.kind === 'venta' ? '' : (m.proveedor || ''));
+      const conceptoCrudo = m.tipoDoc === 'poliza' ? (m.conceptoLinea || '') : (m.kind === 'venta' ? (m.descripcion || '') : ((m.concepto || m.descripcion || '') + (m.gasto_detalle ? ' — ' + m.gasto_detalle : '')));
+      // «Tiendas chedraui — Tiendas chedraui — Tiendas chedraui» → «Tiendas chedraui»: no se repite lo que ya se dijo (solo presentación)
+      const vistos = new Set(), partes = [];
+      [...terceroCrudo.split(' — '), conceptoCrudo].map(x => x.trim()).filter(Boolean).forEach(x => { const k = x.toLowerCase(); if (!vistos.has(k)) { vistos.add(k); partes.push(x); } });
+      const tercero = '', concepto = partes.join(' — ');
       const tipo = tipoPolizaDerivado(m);
       const texto = `${tipo} ${tercero} ${concepto} ${fmtNum(m.depositos)} ${fmtNum(m.cargos)} ${Number(m.depositos) || ''} ${Number(m.cargos) || ''}`.toLowerCase();
       f.texto = texto;
@@ -24535,8 +24539,10 @@ async function getPolizaLineasParaCuenta(businessId, tipo, refId, hastaFecha) {
     polizas.push(...(data || []));
   }
   const polizaMap = Object.fromEntries((polizas || []).map(p => [p.id, p]));
-  return lineas.map(l => ({ ...l, poliza: polizaMap[l.poliza_id] })).filter(l => l.poliza && (!hastaFecha || l.poliza.fecha <= hastaFecha));
+  return lineas.map(l => ({ ...l, poliza: polizaMap[l.poliza_id] })).filter(l => l.poliza && (!hastaFecha || l.poliza.fecha <= hastaFecha))
+    .sort(ordenLineasPoliza); // mismo día: por número de póliza (113, 114, 115…), no por el orden interno de la base
 }
+const ordenLineasPoliza = (a, b) => String(a.poliza.fecha).localeCompare(String(b.poliza.fecha)) || ((Number(a.poliza.numero) || 0) - (Number(b.poliza.numero) || 0)) || String(a.id).localeCompare(String(b.id));
 
 function construirArbolSubcuenta(subcuentaId, subcuentas, porSubcuenta, visitados = new Set()) {
   const sub = subcuentas.find(s => s.id === subcuentaId);
@@ -30089,7 +30095,7 @@ function busquedaPintar(cargandoServidor) {
 // El respaldo anterior por negocio (Excel/JSON) cubre solo 14 de estas tablas; este las cubre todas.
 // ============================================================================================================
 // Versión de la app: se muestra al final de Configuración y va también en index.html como app.js?v=… para que los navegadores (sobre todo el iPhone) bajen la copia nueva en cada entrega.
-const APP_VERSION = '2026-11-06.86';
+const APP_VERSION = '2026-11-06.87';
 // ===== Direcciones propias por pantalla (2026-11-05.3) ============================================================
 // /negocio/pantalla[/subvista][?mes=AAAA-MM]. La dirección se CONSTRUYE del estado de la app y el estado se RESTAURA de la dirección:
 // por eso Regresar/Adelante, recargar y abrir un enlace funcionan sin tocar cada pantalla. Solo se activa en la raíz del sitio.
