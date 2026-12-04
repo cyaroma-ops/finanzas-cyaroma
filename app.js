@@ -20323,6 +20323,7 @@ async function renderBancoLedger(cuentaId, businessId, conceptosTarjetas) {
     loadFacturasClientesPendConNombre(businessId),
   ]);
   const { saldoApertura, rows: ledger } = ledgerRes;
+  await aplicarMarcasAlLedger(cuentaId, ledger); // solo presentación: ✓ en líneas de póliza / depósitos de Ventas ya conciliados
   const monedaCuentaBanco = cuentaArr?.moneda || 'MXN';
   const pfxBanco = prefijoMoneda(monedaCuentaBanco);
   const traspasoCtx = { cuentasBanco: cuentasBancoQ.data || [], monedasEfectivo: monedasEfectivoQ.data || [], origenTipo: 'banco', origenId: cuentaId, origenNombre: 'el banco ' + (cuentaArr?.nombre || ''), origenCorto: 'Banco — ' + (cuentaArr?.nombre || '') };
@@ -20351,7 +20352,7 @@ async function renderBancoLedger(cuentaId, businessId, conceptosTarjetas) {
         <td class="num ledger-input-detalle">${fmtNum(m.depositos)}</td>
         <td class="num ledger-input-detalle">${fmtNum(m.cargos)}</td>
         <td class="num ledger-input-detalle" style="font-weight:700;">${fmt(saldo)}</td>
-        <td></td>
+        <td class="ledger-input-detalle" style="text-align:center;color:var(--green);" title="${m.conciliado ? 'Conciliado el ' + fechaCorta(m.fecha_conciliacion) : 'Pendiente de conciliar'}">${m.conciliado ? '✓' : ''}</td>
         <td></td>
       </tr>`;
     }
@@ -21925,81 +21926,238 @@ async function generarFacturasRecurrentesSiCorresponde(businessId) {
   return generadas;
 }
 
-/* ---------- Conciliación bancaria ---------- */
+/* ---------- Conciliación bancaria (06.85) ---------- */
+// La conciliación NO mueve saldos: solo marca qué movimientos ya aparecen en el estado de cuenta del banco.
+// Marcas de lo que NO es un movimiento de fz_bancos_mov (líneas de póliza y depósitos automáticos de Ventas): tabla pequeña
+// fz_conciliacion_marcas (SQL 06.85). Si esa tabla aún no existe, todo funciona igual, solo que esas marcas no se guardan.
+let CONC_MARCAS_OK = null;
+const concTablaFalta = (error) => !!error && /42P01|PGRST205|does not exist|schema cache|Could not find the table/i.test(String(error.message || '') + ' ' + String(error.code || ''));
+async function cargarMarcasConciliacion(cuentaId) {
+  if (CONC_MARCAS_OK === false) return new Map();
+  try {
+    const { data, error } = await fetchTodasLasPaginas(() => sb.from('fz_conciliacion_marcas').select('fila_id,fecha_conciliacion').eq('cuenta_id', cuentaId).order('fila_id'));
+    if (error) { if (concTablaFalta(error)) CONC_MARCAS_OK = false; return new Map(); }
+    CONC_MARCAS_OK = true;
+    return new Map((data || []).map(r => [r.fila_id, r.fecha_conciliacion]));
+  } catch (_) { return new Map(); }
+}
+// Solo presentación: pinta la ✓ del libro de Bancos también en las líneas de póliza y depósitos de Ventas ya conciliados.
+async function aplicarMarcasAlLedger(cuentaId, filas) {
+  if (!(filas || []).some(r => r.auto)) return;
+  const marcas = await cargarMarcasConciliacion(cuentaId);
+  if (!marcas.size) return;
+  filas.forEach(r => { if (r.auto && marcas.has(r.id)) { r.conciliado = true; r.fecha_conciliacion = marcas.get(r.id); } });
+}
+// TODAS las filas del libro de la cuenta (movimientos + líneas de póliza + depósitos automáticos de Ventas), con la misma lógica y los mismos
+// ids que el libro de Bancos, pero leyendo de 1,000 en 1,000 (PostgREST corta cada consulta en 1,000 sin avisar).
+async function conciliacionCargarLibro(businessId, cuenta, conceptosTarjetas) {
+  const concepts = conceptosParaBanco(cuenta, conceptosTarjetas);
+  const conVentas = concepts.length > 0 && ventasAfectaFueraDeSuRegistro(businessId);
+  const vacio = { data: [], error: null };
+  const [ventasR, matR, movsR, lineasR, marcas] = await Promise.all([
+    conVentas ? fetchTodasLasPaginas(() => sb.from('fz_ventas').select('id,fecha,recon_data').eq('business_id', businessId).order('fecha').order('id')) : vacio,
+    conVentas ? fetchTodasLasPaginas(() => sb.from('fz_bancos_mov').select('venta_id,concepto_venta_id').eq('cuenta_id', cuenta.id).not('venta_id', 'is', null).order('id')) : vacio,
+    fetchTodasLasPaginas(() => sb.from('fz_bancos_mov').select('*').eq('cuenta_id', cuenta.id).order('fecha').order('created_at').order('id')),
+    fetchTodasLasPaginas(() => sb.from('fz_polizas_lineas').select('*').eq('business_id', businessId).eq('cuenta_tipo', 'banco').eq('cuenta_ref_id', cuenta.id).order('id')),
+    cargarMarcasConciliacion(cuenta.id),
+  ]);
+  const fallo = [ventasR, matR, movsR, lineasR].find(r => r.error);
+  if (fallo) throw new Error(fallo.error.message || 'No se pudieron leer los movimientos');
+  const filas = [];
+  if (conVentas) {
+    const ya = new Set((matR.data || []).map(m => m.venta_id + ':' + m.concepto_venta_id));
+    (ventasR.data || []).forEach(v => concepts.forEach(c => {
+      if (ya.has(v.id + ':' + c.id)) return;
+      const entry = (v.recon_data || {})[c.id];
+      if (entry && Number(entry.monto)) filas.push({ id: 'auto-' + v.id + '-' + c.id, kind: 'venta', fecha: v.fecha, descripcion: `Tarjetas conciliadas en Ventas (${c.nombre})`, concepto: 'Corte de caja', cargos: 0, depositos: Number(entry.monto) || 0, auto: true });
+    }));
+  }
+  const lineas = lineasR.data || [];
+  if (lineas.length) {
+    const ids = [...new Set(lineas.map(l => l.poliza_id))], polizaMap = {};
+    for (let i = 0; i < ids.length; i += 100) {
+      const { data, error } = await sb.from('fz_polizas').select('id,fecha,concepto,numero').in('id', ids.slice(i, i + 100));
+      if (error) throw new Error(error.message || 'No se pudieron leer las pólizas');
+      (data || []).forEach(p => { polizaMap[p.id] = p; });
+    }
+    lineas.forEach(l => {
+      const p = polizaMap[l.poliza_id]; if (!p) return;
+      filas.push({ id: 'poliza-' + l.id, kind: 'poliza', tipoDoc: 'poliza', numeroPoliza: p.numero, terceroLinea: l.proveedor || '', conceptoLinea: l.descripcion || p.concepto || '', fecha: p.fecha, descripcion: `Póliza #${p.numero ?? ''} — ${l.descripcion || p.concepto || ''}`, concepto: 'Póliza de diario', cargos: Number(l.abono) || 0, depositos: Number(l.cargo) || 0, auto: true });
+    });
+  }
+  filas.forEach(r => { if (marcas.has(r.id)) { r.conciliado = true; r.fecha_conciliacion = marcas.get(r.id); } });
+  (movsR.data || []).forEach(m => filas.push({ ...m, kind: 'mov', auto: false }));
+  filas.sort((a, b) => a.fecha.localeCompare(b.fecha) || (a.created_at || '').localeCompare(b.created_at || ''));
+  return filas;
+}
 async function abrirModalConciliacion(cuentaId, businessId, onDone) {
-  document.getElementById('concFechaCorte').value = todayStr();
-  document.getElementById('concSaldoBanco').value = '';
-  document.getElementById('concLista').innerHTML = '';
-  document.getElementById('concResumen').innerHTML = '';
+  const $ = (id) => document.getElementById(id);
+  $('concFechaCorte').value = todayStr();
+  $('concSaldoBanco').value = '';
+  $('concBuscar').value = '';
+  $('concVer').value = 'todos';
+  $('concLista').innerHTML = `<tr><td colspan="7" class="empty">Cargando movimientos…</td></tr>`;
+  $('concResumen').innerHTML = '';
+  $('concConteo').textContent = '';
+  $('concCuentaEtiqueta').textContent = '';
+  $('modalConciliacion').classList.add('show');
 
-  const cargarLista = async () => {
-    const fechaCorte = document.getElementById('concFechaCorte').value || todayStr();
-    const { data: todos } = await sb.from('fz_bancos_mov').select('*').eq('cuenta_id', cuentaId).lte('fecha', fechaCorte).order('fecha');
-    const movimientos = todos || [];
-    const saldoLibros = movimientos.reduce((s,m) => s + (Number(m.depositos)||0) - (Number(m.cargos)||0), 0);
-    const pendientes = movimientos.filter(m => !m.conciliado);
-    const yaConciliados = movimientos.filter(m => m.conciliado);
+  let cuenta, libro;
+  try {
+    const [cuentaQ, conceptosQ] = await Promise.all([
+      sb.from('fz_bancos_cuentas').select('*').eq('id', cuentaId).single(),
+      sb.from('fz_conceptos').select('*').eq('business_id', businessId).in('categoria', ['tarjetas', 'bancos']),
+    ]);
+    cuenta = cuentaQ.data;
+    if (!cuenta) throw new Error('No se encontró la cuenta');
+    libro = await conciliacionCargarLibro(businessId, cuenta, conceptosQ.data || []);
+  } catch (e) {
+    $('concLista').innerHTML = `<tr><td colspan="7" class="empty">No se pudieron leer los movimientos (${escHtml(e.message || '')}). Cierra e intenta de nuevo; no se cambió nada.</td></tr>`;
+    $('cerrarConciliacionBtn').onclick = () => toast('No se pudieron leer los movimientos; no se puede cerrar la conciliación.', 'error');
+    $('closeConciliacion').onclick = () => $('modalConciliacion').classList.remove('show');
+    return;
+  }
+  $('concCuentaEtiqueta').textContent = `${cuenta.nombre || ''} · ${cuenta.moneda || 'MXN'}`;
+  const saldoInicial = Number(cuenta.saldo_inicial) || 0;
+  const neto = (m) => (Number(m.depositos) || 0) - (Number(m.cargos) || 0);
+  const decisiones = new Map(); // clave de fila → true/false (lo que la persona fue marcando; sobrevive a cambiar la fecha de corte)
+  let filas = [];
 
-    const box = document.getElementById('concLista');
-    box.innerHTML = pendientes.length ? agruparGastosLedger(pendientes).map(m => `
-      <tr>
-        <td><input type="checkbox" class="conc-check" data-id="${m._grupoMiembros ? m._grupoMiembros.map(x => x.id).join(',') : m.id}" data-monto="${(Number(m.depositos)||0)-(Number(m.cargos)||0)}"></td>
-        <td>${fechaCorta(m.fecha)}</td>
-        <td>${m.proveedor ? escHtml(m.proveedor) + ' — ' : ''}${escHtml(m.descripcion || '')}${m._grupoMiembros ? ` <span style="color:var(--muted);font-size:11.5px;">(${m._grupoMiembros.length} conceptos)</span>` : ''}</td>
+  const render = () => {
+    const fechaCorte = $('concFechaCorte').value || todayStr();
+    const hasta = libro.filter(m => m.fecha <= fechaCorte);
+    filas = agruparGastosLedger(hasta).map(m => {
+      const ids = m._grupoMiembros ? m._grupoMiembros.map(x => x.id) : [m.id];
+      const clave = ids.join(',');
+      return { m, ids, clave, auto: !!m.auto, yaConciliada: !!m.conciliado, marcada: decisiones.has(clave) ? decisiones.get(clave) : !!m.conciliado, monto: neto(m) };
+    });
+    let corrido = saldoInicial;
+    const html = filas.map(f => {
+      const m = f.m;
+      corrido += f.monto;
+      const tercero = m.tipoDoc === 'poliza' ? (m.terceroLinea || '') : (m.kind === 'venta' ? '' : (m.proveedor || ''));
+      const concepto = m.tipoDoc === 'poliza' ? (m.conceptoLinea || '') : (m.kind === 'venta' ? (m.descripcion || '') : ((m.concepto || m.descripcion || '') + (m.gasto_detalle ? ' — ' + m.gasto_detalle : '')));
+      const tipo = tipoPolizaDerivado(m);
+      const texto = `${tipo} ${tercero} ${concepto} ${fmtNum(m.depositos)} ${fmtNum(m.cargos)} ${Number(m.depositos) || ''} ${Number(m.cargos) || ''}`.toLowerCase();
+      f.texto = texto;
+      return `<tr class="conc-fila" data-clave="${escAttr(f.clave)}" data-q="${escAttr(texto)}" data-ya="${f.yaConciliada ? 1 : 0}">
+        <td><input type="checkbox" class="conc-check" ${f.marcada ? 'checked' : ''}></td>
+        <td style="white-space:nowrap;">${fechaCorta(m.fecha)}</td>
+        <td style="white-space:nowrap;">${escHtml(tipo)}</td>
+        <td>${tercero ? escHtml(tercero) + ' — ' : ''}${escHtml(concepto)}${m._grupoMiembros ? ` <span style="color:var(--muted);font-size:11.5px;">(${m._grupoMiembros.length} conceptos)</span>` : ''}${f.yaConciliada ? ` <span style="color:var(--green);font-size:11.5px;" title="Conciliado el ${escAttr(fechaCorta(m.fecha_conciliacion))}">✓ ${escHtml(fechaCorta(m.fecha_conciliacion))}</span>` : ''}</td>
         <td class="num">${fmtNum(m.depositos)}</td>
         <td class="num">${fmtNum(m.cargos)}</td>
-      </tr>`).join('') : `<tr><td colspan="5" class="empty">No hay movimientos pendientes de conciliar hasta esta fecha.</td></tr>`;
-
-    const actualizarResumen = () => {
-      const saldoBanco = leerMonto(document.getElementById('concSaldoBanco').value) || 0;
-      const marcados = Array.from(box.querySelectorAll('.conc-check:checked'));
-      const totalMarcadoAhora = marcados.reduce((s,c) => s + (Number(c.dataset.monto)||0), 0);
-      const saldoYaConciliado = yaConciliados.reduce((s,m) => s + (Number(m.depositos)||0) - (Number(m.cargos)||0), 0);
-      const saldoSegunMarcados = saldoYaConciliado + totalMarcadoAhora;
-      const diferencia = saldoBanco - saldoSegunMarcados;
-      const cuadra = Math.abs(diferencia) < 0.01;
-      document.getElementById('concResumen').innerHTML = `
-        <div style="display:flex;justify-content:space-between;margin-bottom:3px;"><span>Saldo según tus libros (a esta fecha)</span><strong>${fmt(saldoLibros)}</strong></div>
-        <div style="display:flex;justify-content:space-between;margin-bottom:3px;"><span>Saldo según lo marcado + ya conciliado antes</span><strong>${fmt(saldoSegunMarcados)}</strong></div>
-        <div style="display:flex;justify-content:space-between;margin-bottom:3px;"><span>Saldo según el banco (el que escribiste)</span><strong>${fmt(saldoBanco)}</strong></div>
-        <div style="display:flex;justify-content:space-between;color:${cuadra?'var(--green)':'var(--muted)'};font-weight:700;border-top:1px solid var(--line);padding-top:6px;margin-top:4px;"><span>${cuadra?'✓ Concilia exacto':'Diferencia'}</span><span>${cuadra?'':fmt(Math.abs(diferencia))}</span></div>
-        <p style="font-size:11px;color:var(--muted);margin-top:6px;">Lo que quede sin marcar (${pendientes.length - marcados.length} de ${pendientes.length}) son cheques o depósitos en tránsito — todavía no aparecen en el banco.</p>
-      `;
-    };
-    box.querySelectorAll('.conc-check').forEach(chk => chk.addEventListener('change', actualizarResumen));
-    actualizarResumen();
-    document.getElementById('concMarcarTodos').onchange = (e) => {
-      box.querySelectorAll('.conc-check').forEach(chk => chk.checked = e.target.checked);
-      actualizarResumen();
-    };
-    document.getElementById('concSaldoBanco').oninput = actualizarResumen;
-
-    document.getElementById('cerrarConciliacionBtn').onclick = async () => {
-      const idsMarcados = Array.from(box.querySelectorAll('.conc-check:checked')).flatMap(c => String(c.dataset.id).split(','));
-      if (!idsMarcados.length) { toast('Marca al menos un movimiento que ya aparezca en el banco.', 'error'); return; }
-      const saldoBanco = leerMonto(document.getElementById('concSaldoBanco').value) || 0;
-      const totalMarcadoAhora = Array.from(box.querySelectorAll('.conc-check:checked')).reduce((s,c) => s + (Number(c.dataset.monto)||0), 0);
-      const saldoYaConciliado = yaConciliados.reduce((s,m) => s + (Number(m.depositos)||0) - (Number(m.cargos)||0), 0);
-      const diferencia = saldoBanco - (saldoYaConciliado + totalMarcadoAhora);
-      if (!confirm(`¿Cerrar esta conciliación? Se marcarán ${idsMarcados.length} movimiento(s) como conciliados con fecha ${fechaCorte}.${Math.abs(diferencia) > 0.01 ? ' Ojo: queda una diferencia de ' + fmt(Math.abs(diferencia)) + ' sin explicar.' : ''}`)) return;
-      await sb.from('fz_bancos_mov').update({ conciliado: true, fecha_conciliacion: fechaCorte }).in('id', idsMarcados);
-      await sb.from('fz_conciliaciones_bancarias').insert({
-        business_id: businessId, cuenta_id: cuentaId, fecha_corte: fechaCorte,
-        saldo_banco: saldoBanco, saldo_libros: saldoLibros, diferencia,
-      });
-      registrarAuditoria(businessId, 'editar', 'Bancos', `Conciliación al ${fechaCorte} — ${idsMarcados.length} movimiento(s), saldo banco ${fmt(saldoBanco)}`);
-      toast('Conciliación cerrada.');
-      document.getElementById('modalConciliacion').classList.remove('show');
-      onDone();
-    };
+        <td class="num" style="color:var(--muted);">${fmtNum(corrido)}</td>
+      </tr>`;
+    }).join('');
+    $('concLista').innerHTML = html || `<tr><td colspan="7" class="empty">No hay movimientos hasta esta fecha.</td></tr>`;
+    const box = $('concLista');
+    box.querySelectorAll('.conc-fila').forEach((tr, i) => {
+      tr.querySelector('.conc-check').addEventListener('change', (e) => { filas[i].marcada = e.target.checked; decisiones.set(filas[i].clave, e.target.checked); resumen(); });
+    });
+    filtrar();
   };
-  document.getElementById('concFechaCorte').onchange = cargarLista;
-  await cargarLista();
-  document.getElementById('modalConciliacion').classList.add('show');
+  const trs = () => Array.from($('concLista').querySelectorAll('.conc-fila'));
+  const filtrar = () => {
+    const q = $('concBuscar').value.trim().toLowerCase(), ver = $('concVer').value;
+    let visibles = 0;
+    trs().forEach((tr, i) => {
+      const f = filas[i];
+      const ok = (!q || f.texto.includes(q)) && (ver === 'todos' || (ver === 'sin' && !f.marcada) || (ver === 'marcados' && f.marcada));
+      tr.style.display = ok ? '' : 'none';
+      if (ok) visibles++;
+    });
+    $('concConteo').textContent = `Mostrando ${visibles} de ${filas.length} movimientos`;
+    resumen();
+  };
+  const resumen = () => {
+    const fechaCorte = $('concFechaCorte').value || todayStr();
+    const textoBanco = $('concSaldoBanco').value.trim();
+    const saldoBanco = leerMonto(textoBanco) || 0;
+    const libros = saldoInicial + filas.reduce((s, f) => s + f.monto, 0);
+    const marcadas = filas.filter(f => f.marcada);
+    const cambios = filas.filter(f => f.marcada !== f.yaConciliada).length;
+    const saldoMarcado = saldoInicial + marcadas.reduce((s, f) => s + f.monto, 0);
+    const dLibros = saldoBanco - libros, dMarcado = saldoBanco - saldoMarcado;
+    const cuadraLibros = textoBanco !== '' && Math.abs(dLibros) < 0.01, cuadraMarcado = textoBanco !== '' && Math.abs(dMarcado) < 0.01;
+    const fila = (a, b, extra = '') => `<div style="display:flex;justify-content:space-between;gap:10px;margin-bottom:4px;${extra}"><span>${a}</span><strong style="white-space:nowrap;">${b}</strong></div>`;
+    let h = fila('Saldo según tus libros (a la fecha de corte)', fmt(libros)) + fila('Saldo según el banco (el que escribiste)', textoBanco === '' ? '—' : fmt(saldoBanco));
+    if (textoBanco === '') h += `<p style="font-size:12px;color:var(--muted);margin:8px 0 0;">Escribe el saldo final de tu estado de cuenta para ver si cuadra.</p>`;
+    else if (cuadraLibros) h += fila('✓ Cuadra con tus libros', '', 'color:var(--green);border-top:1px solid var(--line);padding-top:6px;margin-top:4px;') + `<p style="font-size:12px;color:var(--muted);margin:2px 0 0;">No necesitas marcar nada: puedes cerrar la conciliación.</p>`;
+    else h += fila('Diferencia (banco − libros)', fmt(dLibros), 'color:var(--red);border-top:1px solid var(--line);padding-top:6px;margin-top:4px;') + `<p style="font-size:12px;color:var(--muted);margin:2px 0 0;">No cuadra. Marca a la izquierda lo que <strong>ya aparece en tu estado de cuenta</strong>; lo que quede sin marcar son cheques o depósitos en tránsito.</p>`;
+    if (textoBanco !== '' && (!cuadraLibros || cambios > 0)) {
+      h += `<div style="border-top:1px dashed var(--line);margin-top:10px;padding-top:8px;">` + fila(`Saldo según lo marcado${saldoInicial ? ' (incluye saldo inicial)' : ''}`, fmt(saldoMarcado)) + fila(cuadraMarcado ? '✓ Concilia exacto' : 'Diferencia con lo marcado', cuadraMarcado ? '' : fmt(dMarcado), `color:${cuadraMarcado ? 'var(--green)' : 'var(--red)'};`) + `<p style="font-size:11.5px;color:var(--muted);margin:2px 0 0;">Sin marcar: ${filas.length - marcadas.length} de ${filas.length}.</p></div>`;
+    }
+    $('concResumen').innerHTML = h;
+    const vis = trs().filter(tr => tr.style.display !== 'none');
+    const todos = $('concMarcarTodos');
+    todos.checked = vis.length > 0 && vis.every(tr => tr.querySelector('.conc-check').checked);
+    resumen.estado = { fechaCorte, saldoBanco, textoBanco, libros, saldoMarcado, dLibros, dMarcado, cuadraLibros, cambios, marcadas: marcadas.length };
+  };
+
+  $('concFechaCorte').onchange = render;
+  $('concSaldoBanco').oninput = resumen;
+  $('concBuscar').oninput = filtrar;
+  $('concVer').onchange = filtrar;
+  $('concMarcarTodos').onchange = (e) => {
+    trs().forEach((tr, i) => {
+      if (tr.style.display === 'none') return;
+      tr.querySelector('.conc-check').checked = e.target.checked; filas[i].marcada = e.target.checked; decisiones.set(filas[i].clave, e.target.checked);
+    });
+    filtrar();
+  };
+  $('closeConciliacion').onclick = () => $('modalConciliacion').classList.remove('show');
+
+  $('cerrarConciliacionBtn').onclick = async () => {
+    resumen();
+    const s = resumen.estado;
+    if (s.textoBanco === '') { toast('Escribe el saldo según el banco (el de tu estado de cuenta).', 'error'); return; }
+    if (!s.cuadraLibros && !s.cambios) { toast('No cuadra con tus libros. Marca los movimientos que ya aparecen en el banco, o revisa el saldo que escribiste.', 'error'); return; }
+    const nuevas = filas.filter(f => f.marcada && !f.yaConciliada), quitadas = filas.filter(f => !f.marcada && f.yaConciliada);
+    const usaMarcas = s.cambios > 0;
+    const diferencia = usaMarcas ? s.dMarcado : s.dLibros;
+    const idsMov = (lista) => lista.filter(f => !f.auto).flatMap(f => f.ids);
+    const idsAuto = (lista) => lista.filter(f => f.auto).flatMap(f => f.ids);
+    const autoNuevas = idsAuto(nuevas), autoQuitadas = idsAuto(quitadas);
+    const sinTabla = (autoNuevas.length || autoQuitadas.length) && CONC_MARCAS_OK === false;
+    const detalle = usaMarcas ? `Se marcarán ${nuevas.length} movimiento(s)${quitadas.length ? ' y se desmarcarán ' + quitadas.length : ''} como conciliados con fecha ${s.fechaCorte}.` : `Cuadra con tus libros: no se marca ningún movimiento; solo queda registrada la conciliación al ${s.fechaCorte}.`;
+    if (!confirm(`¿Cerrar esta conciliación? ${detalle}${Math.abs(diferencia) > 0.01 ? ' Ojo: queda una diferencia de ' + fmt(Math.abs(diferencia)) + ' sin explicar.' : ''}${sinTabla ? '\n\nAviso: las líneas de póliza y depósitos de Ventas no se pueden guardar como conciliadas todavía (falta correr el SQL 06.85); los demás sí.' : ''}`)) return;
+    const boton = $('cerrarConciliacionBtn'); boton.disabled = true;
+    try {
+      for (const [lista, valores] of [[idsMov(nuevas), { conciliado: true, fecha_conciliacion: s.fechaCorte }], [idsMov(quitadas), { conciliado: false, fecha_conciliacion: null }]]) {
+        for (let i = 0; i < lista.length; i += 100) {
+          const { error } = await sb.from('fz_bancos_mov').update(valores).in('id', lista.slice(i, i + 100));
+          if (error) throw error;
+        }
+      }
+      if (!sinTabla) {
+        if (autoNuevas.length) {
+          const filasMarca = autoNuevas.map(id => ({ business_id: businessId, cuenta_id: cuentaId, fila_id: id, tipo: id.startsWith('poliza-') ? 'poliza' : 'venta', fecha_conciliacion: s.fechaCorte, usuario_email: STATE.user?.email || null }));
+          for (let i = 0; i < filasMarca.length; i += 200) {
+            const { error } = await sb.from('fz_conciliacion_marcas').upsert(filasMarca.slice(i, i + 200), { onConflict: 'cuenta_id,fila_id' });
+            if (error) throw error;
+          }
+        }
+        for (let i = 0; i < autoQuitadas.length; i += 100) {
+          const { error } = await sb.from('fz_conciliacion_marcas').delete().eq('cuenta_id', cuentaId).in('fila_id', autoQuitadas.slice(i, i + 100));
+          if (error) throw error;
+        }
+      }
+      const { error: errC } = await sb.from('fz_conciliaciones_bancarias').insert({ business_id: businessId, cuenta_id: cuentaId, fecha_corte: s.fechaCorte, saldo_banco: s.saldoBanco, saldo_libros: s.libros, diferencia });
+      if (errC) throw errC;
+    } catch (e) {
+      boton.disabled = false;
+      toast('No se pudo cerrar la conciliación: ' + (e.message || e) + '. Revisa Bancos antes de repetirla.', 'error');
+      return;
+    }
+    boton.disabled = false;
+    registrarAuditoria(businessId, 'editar', 'Bancos', `Conciliación al ${s.fechaCorte} — ${usaMarcas ? nuevas.length + ' marcado(s)' + (quitadas.length ? ', ' + quitadas.length + ' desmarcado(s)' : '') : 'cuadra con libros, sin marcar'}, saldo banco ${fmt(s.saldoBanco)}, diferencia ${fmt(diferencia)}`);
+    toast('Conciliación cerrada.');
+    $('modalConciliacion').classList.remove('show');
+    onDone();
+  };
+  render();
 }
-document.getElementById('closeConciliacion').addEventListener('click', () => {
-  document.getElementById('modalConciliacion').classList.remove('show');
-});
 
 async function abrirElegirFacturaCobro(businessId, clientePreseleccionado) {
   const pendientes = (await loadFacturasClientesPendConNombre(businessId)).filter(f => f.estatus !== 'Pagado');
@@ -24869,7 +25027,7 @@ const OPERA_CAPS = ['capturar_facturas', 'pagar_cobrar', 'capturar_ventas', 'cla
 // (un pago mueve banco o caja, una factura nace de un XML) se aceptan TODAS las capacidades que intervienen, para no dejar nada a medias.
 const TABLA_CAPS = {
   fz_efectivo_mov: ['editar_efectivo', 'editar_bancos', ...OPERA_CAPS], fz_bancos_mov: ['editar_efectivo', 'editar_bancos', ...OPERA_CAPS],
-  fz_efectivo_monedas: ['editar_efectivo', 'capturar_tc'], fz_bancos_cuentas: ['editar_bancos', 'pagar_cobrar'], fz_conciliaciones_bancarias: ['editar_bancos'],
+  fz_efectivo_monedas: ['editar_efectivo', 'capturar_tc'], fz_bancos_cuentas: ['editar_bancos', 'pagar_cobrar'], fz_conciliaciones_bancarias: ['editar_bancos'], fz_conciliacion_marcas: ['editar_bancos'],
   fz_ventas: ['capturar_ventas'], fz_conceptos_venta: ['capturar_ventas'],
   fz_proveedores: ['capturar_facturas', 'clasificar_xml', 'pagar_cobrar'], fz_proveedores_catalogo: ['capturar_facturas', 'clasificar_xml'],
   fz_facturas_clientes: ['capturar_facturas', 'pagar_cobrar', 'clasificar_xml'], fz_clientes: ['capturar_facturas'], fz_productos_servicios: ['capturar_facturas'],
@@ -29927,7 +30085,7 @@ function busquedaPintar(cargandoServidor) {
 // El respaldo anterior por negocio (Excel/JSON) cubre solo 14 de estas tablas; este las cubre todas.
 // ============================================================================================================
 // Versión de la app: se muestra al final de Configuración y va también en index.html como app.js?v=… para que los navegadores (sobre todo el iPhone) bajen la copia nueva en cada entrega.
-const APP_VERSION = '2026-11-06.84';
+const APP_VERSION = '2026-11-06.85';
 // ===== Direcciones propias por pantalla (2026-11-05.3) ============================================================
 // /negocio/pantalla[/subvista][?mes=AAAA-MM]. La dirección se CONSTRUYE del estado de la app y el estado se RESTAURA de la dirección:
 // por eso Regresar/Adelante, recargar y abrir un enlace funcionan sin tocar cada pantalla. Solo se activa en la raíz del sitio.
@@ -30141,7 +30299,7 @@ function normalizarMes(v) {   // acepta 2026-11, 2026-1, 11-2026, 11/2026 → '2
   new MutationObserver((ms) => ms.forEach(m => m.addedNodes.forEach(escanear))).observe(document.body, { childList: true, subtree: true });
 })();
 
-const RESPALDO_TABLAS = [['businesses', ['id']], ['fz_cuentas_mayor', ['id']], ['fz_subcuentas', ['id']], ['fz_polizas', ['id']], ['fz_polizas_lineas', ['id']], ['fz_proveedores_catalogo', ['id']], ['fz_proveedores', ['id']], ['fz_ventas', ['id']], ['fz_conceptos_venta', ['id']], ['fz_conceptos_sistema', ['id']], ['fz_conceptos', ['id']], ['fz_efectivo_monedas', ['id']], ['fz_efectivo_mov', ['id']], ['fz_bancos_cuentas', ['id']], ['fz_bancos_mov', ['id']], ['fz_pl_gastos', ['id']], ['fz_usuarios_autorizados', ['id']], ['fz_usuario_negocios', ['id']], ['fz_auditoria', ['id']], ['fz_auditoria_eliminados', ['id']], ['fz_adjuntos', ['id']], ['fz_pagos_aplicados', ['id']], ['fz_clientes', ['id']], ['fz_productos_servicios', ['id']], ['fz_folios_contador', ['business_id', 'tipo']], ['fz_facturas_clientes', ['id']], ['fz_facturas_clientes_lineas', ['id']], ['fz_cobros_aplicados', ['id']], ['fz_ordenes_venta', ['id']], ['fz_ordenes_venta_lineas', ['id']], ['fz_conciliaciones_bancarias', ['id']], ['fz_cierres_periodo', ['id']], ['fz_tc_cierre', ['id']], ['fz_tipos_cambio_cierre', ['id']], ['fz_cfdi', ['id']], ['fz_cfdi_bitacora', ['id']], ['fz_activos_fijos', ['id']], ['fz_depreciaciones_generadas', ['id']], ['fz_inpc_valores', ['id']], ['fz_recargos_tasas', ['id']], ['fz_pagos_impuestos', ['id']], ['fz_isr_datos_anuales', ['id']], ['fz_isr_conceptos', ['id']], ['fz_provisiones_fiscales', ['id']], ['fz_iva_realizaciones', ['id']], ['fz_aplicaciones_pago_fiscal', ['id']], ['fz_regimenes_fiscales_negocio', ['id']], ['fz_dias_inhabiles_fiscales', ['id']], ['fz_declaraciones_fiscales', ['id']], ['fz_reglas_vencimiento_impuesto', []], ['fz_calendario_fiscal_validacion', []], ['fz_catalogo_regimenes_fiscales', []], ['fz_papeles_trabajo', ['id']], ['fz_papel_conceptos', ['id']], ['fz_papel_concepto_fuentes', ['id']], ['fz_papel_concepto_accesorios', ['id']], ['fz_papel_historial', ['id']], ['fz_papel_soportes', ['id']], ['fz_mapeo_cuenta_concepto_fiscal', ['id']], ['fz_perdidas_fiscales', ['id']], ['fz_perdidas_fiscales_actualizaciones', ['id']], ['fz_perdidas_fiscales_aplicaciones', ['id']], ['fz_perdidas_fiscales_cierres', ['id']], ['fz_perdidas_fiscales_historial', ['id']], ['fz_perdidas_fiscales_soportes', ['id']], ['fz_ptu_eventos', ['id']], ['fz_ptu_historial', ['id']], ['fz_pagos_por_clasificar', ['id']], ['fz_iva_saldos_favor', ['id']], ['fz_iva_saldos_favor_movimientos', ['id']], ['fz_iva_saldos_favor_devoluciones', ['id']], ['fz_iva_saldo_favor_periodo_activo', ['id']]];
+const RESPALDO_TABLAS = [['businesses', ['id']], ['fz_cuentas_mayor', ['id']], ['fz_subcuentas', ['id']], ['fz_polizas', ['id']], ['fz_polizas_lineas', ['id']], ['fz_proveedores_catalogo', ['id']], ['fz_proveedores', ['id']], ['fz_ventas', ['id']], ['fz_conceptos_venta', ['id']], ['fz_conceptos_sistema', ['id']], ['fz_conceptos', ['id']], ['fz_efectivo_monedas', ['id']], ['fz_efectivo_mov', ['id']], ['fz_bancos_cuentas', ['id']], ['fz_bancos_mov', ['id']], ['fz_pl_gastos', ['id']], ['fz_usuarios_autorizados', ['id']], ['fz_usuario_negocios', ['id']], ['fz_auditoria', ['id']], ['fz_auditoria_eliminados', ['id']], ['fz_adjuntos', ['id']], ['fz_pagos_aplicados', ['id']], ['fz_clientes', ['id']], ['fz_productos_servicios', ['id']], ['fz_folios_contador', ['business_id', 'tipo']], ['fz_facturas_clientes', ['id']], ['fz_facturas_clientes_lineas', ['id']], ['fz_cobros_aplicados', ['id']], ['fz_ordenes_venta', ['id']], ['fz_ordenes_venta_lineas', ['id']], ['fz_conciliaciones_bancarias', ['id']], ['fz_conciliacion_marcas', ['id']], ['fz_cierres_periodo', ['id']], ['fz_tc_cierre', ['id']], ['fz_tipos_cambio_cierre', ['id']], ['fz_cfdi', ['id']], ['fz_cfdi_bitacora', ['id']], ['fz_activos_fijos', ['id']], ['fz_depreciaciones_generadas', ['id']], ['fz_inpc_valores', ['id']], ['fz_recargos_tasas', ['id']], ['fz_pagos_impuestos', ['id']], ['fz_isr_datos_anuales', ['id']], ['fz_isr_conceptos', ['id']], ['fz_provisiones_fiscales', ['id']], ['fz_iva_realizaciones', ['id']], ['fz_aplicaciones_pago_fiscal', ['id']], ['fz_regimenes_fiscales_negocio', ['id']], ['fz_dias_inhabiles_fiscales', ['id']], ['fz_declaraciones_fiscales', ['id']], ['fz_reglas_vencimiento_impuesto', []], ['fz_calendario_fiscal_validacion', []], ['fz_catalogo_regimenes_fiscales', []], ['fz_papeles_trabajo', ['id']], ['fz_papel_conceptos', ['id']], ['fz_papel_concepto_fuentes', ['id']], ['fz_papel_concepto_accesorios', ['id']], ['fz_papel_historial', ['id']], ['fz_papel_soportes', ['id']], ['fz_mapeo_cuenta_concepto_fiscal', ['id']], ['fz_perdidas_fiscales', ['id']], ['fz_perdidas_fiscales_actualizaciones', ['id']], ['fz_perdidas_fiscales_aplicaciones', ['id']], ['fz_perdidas_fiscales_cierres', ['id']], ['fz_perdidas_fiscales_historial', ['id']], ['fz_perdidas_fiscales_soportes', ['id']], ['fz_ptu_eventos', ['id']], ['fz_ptu_historial', ['id']], ['fz_pagos_por_clasificar', ['id']], ['fz_iva_saldos_favor', ['id']], ['fz_iva_saldos_favor_movimientos', ['id']], ['fz_iva_saldos_favor_devoluciones', ['id']], ['fz_iva_saldo_favor_periodo_activo', ['id']]];
 const RESPALDO_BUCKETS = ['adjuntos', 'cfdi'], RESPALDO_MAX_ARCHIVOS_BYTES = 400 * 1024 * 1024, RESPALDO_AVISO_DIAS = 7;
 function respaldoEstado() { try { return JSON.parse(localStorage.getItem('finanzas_ultimo_respaldo') || 'null'); } catch (_) { return null; } }
 function respaldoDiasDesde(iso) { return Math.floor((Date.now() - new Date(iso).getTime()) / 86400000); }

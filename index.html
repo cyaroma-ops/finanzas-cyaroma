@@ -21,7 +21,24 @@
 <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js" integrity="sha384-+mbV2IY1Zk/X1p/nWllGySJSUN8uMs+gUAN10Or95UBH0fpj6GfKgPmgC5EXieXG" crossorigin="anonymous"></script>
 <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js" integrity="sha384-8FWZA6BGMXhsfO+BLtrJK0We6gg5o1JyO8xQm6peWDEUs17ACA5ziE/NIAkl9z2k" crossorigin="anonymous"></script>
 <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500;600;700&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-<style id="printOrientationStyle">@media print { @page { size: landscape; margin: 12mm 12mm 20mm 12mm; @bottom-center { content: "Página " counter(page) " de " counter(pages); font-size: 9px; color: #999; } } }</style>
+<style id="printOrientationStyle">@media print { @page { size: landscape; margin: 12mm 12mm 20mm 12mm; @bottom-center { content: "Página " counter(page) " de " counter(pages); font-size: 9px; color: #999; } } }
+/* 06.85 — Conciliación bancaria en dos columnas: la lista ocupa todo el alto de la ventana; saldos y botones quedan fijos a la derecha */
+.modal.conc-modal{width:min(1400px,98vw);height:95vh;max-height:95vh;display:flex;flex-direction:column;padding:20px 24px;}
+.conc-cuerpo{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:20px;flex:1;min-height:0;margin-top:12px;}
+.conc-izq{display:flex;flex-direction:column;min-height:0;min-width:0;}
+.conc-filtros{display:flex;gap:8px;margin-bottom:8px;flex-shrink:0;}
+.conc-filtros input,.conc-filtros select{padding:9px 12px;border:1px solid var(--line);border-radius:8px;font:inherit;font-size:13px;background:#fff;color:inherit;}
+.conc-filtros input{flex:1;min-width:0;}
+.conc-filtros select{width:auto;flex-shrink:0;}
+#concTablaWrap{flex:1;min-height:0;overflow:auto;}
+#concTablaWrap thead th{position:sticky;top:0;z-index:2;background:#fff;box-shadow:0 1px 0 var(--line);}
+.conc-fila:hover{background:#f7f9fc;}
+.conc-der{display:flex;flex-direction:column;gap:12px;min-height:0;overflow-y:auto;}
+.conc-der .field{margin-bottom:0;}
+.conc-botones{display:flex;flex-direction:column;gap:8px;margin-top:auto;position:sticky;bottom:0;background:#fff;padding-top:6px;}
+.conc-botones .btn{width:100%;}
+@media(max-width:900px){.conc-cuerpo{grid-template-columns:1fr;overflow-y:auto;}.conc-izq{min-height:420px;}.conc-der{overflow:visible;}}
+</style>
 <style>
 :root{
   --navy-1:#0a1f3d;
@@ -264,7 +281,6 @@ h1,h2,h3,.serif{font-family:'Cormorant Garamond',serif;}
 .cc-menu button{display:block;width:100%;text-align:left;border:none;background:none;padding:8px 10px;border-radius:7px;font:13px Inter,sans-serif;color:var(--navy-1);cursor:pointer;}
 .cc-menu button:hover,.cc-menu button:focus-visible{background:#eef3fb;outline:none;}
 .cc-menu .row-del{color:#c0392b;border-top:1px solid var(--line);border-radius:0 0 7px 7px;margin-top:3px;}
-#concTablaWrap thead th{position:sticky;top:0;z-index:2;box-shadow:0 1px 0 var(--line);}
 .eliminar-mas{position:relative;display:inline-block;}
 .eliminar-mas-btn{width:30px;height:28px;border:1px solid var(--line);border-radius:7px;background:#fff;color:var(--muted);font:700 16px/1 Inter,sans-serif;cursor:pointer;letter-spacing:1px;}
 .eliminar-mas-btn:hover,.eliminar-mas.abierto .eliminar-mas-btn{background:#eef3fb;color:var(--navy-1);}
@@ -3594,31 +3610,43 @@ Transacciones recurrentes
   </div>
 </div>
 
-<!-- Modal: Conciliación bancaria -->
+<!-- Modal: Conciliación bancaria (06.85: dos columnas — lista completa a la izquierda, saldos y botones a la derecha) -->
 <div class="modal-bg" id="modalConciliacion">
-  <div class="modal" id="modalConciliacionCaja" style="width:min(1280px,97vw);max-height:95vh;overflow-y:auto;">
-    <h3>Conciliación bancaria</h3>
-    <p style="font-size:12px;color:var(--muted);margin-bottom:14px;">Compara tu registro contra el estado de cuenta real del banco. Marca los movimientos que ya aparecen ahí — lo que quede sin marcar es lo pendiente de reflejarse (cheques en tránsito, depósitos no procesados, etc.).</p>
-    <div class="grid-2">
-      <div class="field">
-        <label>Fecha de corte (según tu estado de cuenta)</label>
-        <input type="date" id="concFechaCorte">
-      </div>
-      <div class="field">
-        <label>Saldo según el banco (de tu estado de cuenta)</label>
-        <input type="text" inputmode="decimal" id="concSaldoBanco" placeholder="0.00">
-      </div>
+  <div class="modal conc-modal" id="modalConciliacionCaja">
+    <div style="display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-shrink:0;">
+      <h3 style="margin:0;">Conciliación bancaria</h3>
+      <span id="concCuentaEtiqueta" style="font-size:12.5px;color:var(--muted);font-weight:600;"></span>
     </div>
-    <div id="concResumen" style="background:#f7f9fc;border-radius:8px;padding:12px 14px;margin:10px 0 14px;font-size:13px;"></div>
-    <div class="table-wrap" id="concTablaWrap" style="max-height:calc(95vh - 380px);min-height:260px;overflow-y:auto;">
-      <table>
-        <thead><tr><th style="width:36px;"><input type="checkbox" id="concMarcarTodos"></th><th>Fecha</th><th>Descripción</th><th>Depósitos</th><th>Cargos</th></tr></thead>
-        <tbody id="concLista"></tbody>
-      </table>
-    </div>
-    <div class="modal-actions">
-      <button class="btn btn-ghost" id="closeConciliacion">Cerrar</button>
-      <button class="btn btn-gold" id="cerrarConciliacionBtn">Cerrar conciliación</button>
+    <p style="font-size:12px;color:var(--muted);margin:6px 0 0;flex-shrink:0;">Compara tu registro contra el estado de cuenta del banco. Si el saldo cuadra, no necesitas marcar nada. Si no cuadra, marca los movimientos que ya aparecen en el banco — lo que quede sin marcar es lo pendiente de reflejarse (cheques en tránsito, depósitos no procesados, etc.). La conciliación no cambia ningún saldo.</p>
+    <div class="conc-cuerpo">
+      <div class="conc-izq">
+        <div class="conc-filtros">
+          <input type="text" id="concBuscar" placeholder="Buscar por monto, tercero o concepto…" autocomplete="off">
+          <select id="concVer"><option value="todos">Ver: todos</option><option value="sin">Ver: sin marcar</option><option value="marcados">Ver: marcados</option></select>
+        </div>
+        <div class="table-wrap" id="concTablaWrap">
+          <table>
+            <thead><tr><th style="width:36px;"><input type="checkbox" id="concMarcarTodos" title="Marcar / desmarcar los que se ven"></th><th>Fecha</th><th>Tipo</th><th>Descripción</th><th class="num">Depósitos</th><th class="num">Cargos</th><th class="num">Saldo</th></tr></thead>
+            <tbody id="concLista"></tbody>
+          </table>
+        </div>
+        <div id="concConteo" style="font-size:11.5px;color:var(--muted);margin-top:6px;"></div>
+      </div>
+      <div class="conc-der">
+        <div class="field">
+          <label>Fecha de corte (según tu estado de cuenta)</label>
+          <input type="date" id="concFechaCorte">
+        </div>
+        <div class="field">
+          <label>Saldo según el banco (de tu estado de cuenta)</label>
+          <input type="text" inputmode="decimal" id="concSaldoBanco" placeholder="0.00">
+        </div>
+        <div id="concResumen" style="background:#f7f9fc;border-radius:8px;padding:12px 14px;font-size:13px;"></div>
+        <div class="conc-botones">
+          <button class="btn btn-gold" id="cerrarConciliacionBtn">Cerrar conciliación</button>
+          <button class="btn btn-ghost" id="closeConciliacion">Cerrar ventana</button>
+        </div>
+      </div>
     </div>
   </div>
 </div>
@@ -4148,7 +4176,7 @@ Transacciones recurrentes
 </div>
 
 <script src="/config.js"></script>
-<script src="/app.js?v=2026-11-06.84"></script>
+<script src="/app.js?v=2026-11-06.85"></script>
 <div id="alertasPanel" class="alertas-panel" role="dialog" aria-label="Alertas de la Revisión de consistencia" hidden></div>
 </body>
 </html>
