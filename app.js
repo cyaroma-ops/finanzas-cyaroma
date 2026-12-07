@@ -3898,8 +3898,19 @@ async function renderVentas() {
       const montoVal = leerMonto(inp.value);
       if (field === 'tc') registrarAuditoria(b.id, 'editar', 'Ventas', `Tipo de cambio de la venta del ${row.fecha} (${(conceptos.find(c => c.id === conceptoId) || {}).nombre || ''}): ${((rd[conceptoId] || {}).tc) ?? 'vigente'} → ${montoVal}`);
       rd[conceptoId] = { ...(rd[conceptoId] || {}), [field]: montoVal };
+      // 06.88: una divisa sin tipo de cambio guardado cuenta como $0. Si se captura el monto y no hay TC, se guarda el vigente de la caja vinculada (igual que la captura del día).
+      let avisoTc = null;
+      if (field === 'monto') {
+        const cTc = conceptos.find(c => c.id === conceptoId);
+        if (cTc && cTc.es_moneda && montoVal && !(Number(rd[conceptoId].tc) > 0)) {
+          const tcAuto = await tcVigenteParaConcepto(b.id, cTc, row.fecha);
+          if (tcAuto > 0) rd[conceptoId].tc = tcAuto;
+          else avisoTc = `«${cTc.nombre}» no tiene caja vinculada o su caja no tiene tipo de cambio: escribe el tipo de cambio en la cajita de abajo; mientras no esté, ese monto cuenta como $0.`;
+        }
+      }
       const { error: e4 } = await sb.from('fz_ventas').update({ recon_data: rd }).eq('id', ventaId);
       if (e4) { toast('Error guardando: ' + e4.message, 'error'); return; }
+      if (avisoTc) toast(avisoTc, 'error');
       if (field === 'monto') {
         const concepto = conceptos.find(c => c.id === conceptoId);
         if (concepto && concepto.categoria === 'propinas') {
@@ -3954,6 +3965,16 @@ async function quitarDepositosAutomaticosDeVenta(businessId, ventaId) {
 //    depósito automático.
 // Protecciones: solo toca depósitos que SIGUEN siendo automáticos (tipo_entrada 'venta_conciliada'); si ya lo convertiste
 // a otro tipo (por ejemplo un traspaso) no se toca; y no borra un depósito que tenga archivos adjuntos. Solo financieros.
+// 06.88 — TC vigente en la fecha de la caja vinculada al concepto (0 si no hay caja vinculada o no se puede leer).
+async function tcVigenteParaConcepto(businessId, concepto, fecha) {
+  if (!concepto || !concepto.moneda_id) return 0;
+  try {
+    const [cajaQ, vig] = await Promise.all([sb.from('fz_efectivo_monedas').select('*').eq('id', concepto.moneda_id).maybeSingle(), cargarVigenciasTC(businessId)]);
+    if (!cajaQ.data) return 0;
+    const tc = Number(tcVigenteDeCaja(vig, cajaQ.data, fecha)) || 0;
+    return tc > 0 ? Math.round(tc * 10000) / 10000 : 0;
+  } catch (_) { return 0; }
+}
 async function sincronizarDepositoVenta(businessId, ventaId, fecha, concepto, monto) {
   if (!ventasAfectaFueraDeSuRegistro(businessId)) return { accion: 'nada' };
   const tabla = concepto.banco_cuenta_id ? 'fz_bancos_mov' : (concepto.moneda_id ? 'fz_efectivo_mov' : null);
@@ -4060,9 +4081,11 @@ function ventasRowHtml(r, conceptosVenta, porCat, recibidoCats, conceptosSistema
   const cellForRecon = (c) => {
     const entry = rd[c.id] || {};
     if (c.es_moneda) {
+      const tcBloq = !!(c.moneda_id && !puede('editar_tc_operacion'));
+      const sinTc = entry.monto != null && Number(entry.monto) !== 0 && !(Number(entry.tc) > 0); // monto sin tipo de cambio guardado: cuenta como $0
       return `<td><div style="display:flex;flex-direction:column;gap:2px;">
         <input class="cell recon-cell num num-fmt" type="text" inputmode="decimal" placeholder="monto" value="${entry.monto != null ? fmtInputVal(entry.monto) : ''}" data-venta-id="${r.id}" data-concepto="${c.id}" data-field="monto" style="width:70px;">
-        <input class="cell recon-cell num num-fmt${(c.moneda_id && !puede('editar_tc_operacion')) ? ' tc-bloqueado' : ''}" type="text" inputmode="decimal" placeholder="TC vigente" ${(c.moneda_id && !puede('editar_tc_operacion')) ? 'readonly title="Tipo de cambio operativo (si está vacío se usa el vigente en la fecha). Para cambiarlo: Configuración › Divisas y tipos de cambio."' : ''} value="${entry.tc != null ? fmtInputVal(entry.tc) : ''}" data-venta-id="${r.id}" data-concepto="${c.id}" data-field="tc" style="width:70px;color:var(--muted);font-size:11.5px;">
+        <input class="cell recon-cell num num-fmt${tcBloq ? ' tc-bloqueado' : ''}" type="text" inputmode="decimal" placeholder="${tcBloq ? 'TC (se llena solo)' : (c.moneda_id ? 'TC' : 'TC (a mano)')}" ${sinTc ? `title="Sin tipo de cambio: este monto cuenta como $0. ${tcBloq ? 'Vuelve a escribir el monto y el TC se llena solo.' : 'Escribe aquí el tipo de cambio.'}"` : (tcBloq ? 'title="Tipo de cambio operativo. Para cambiarlo: Configuración › Divisas y tipos de cambio."' : '')} ${tcBloq ? 'readonly' : ''} value="${entry.tc != null ? fmtInputVal(entry.tc) : ''}" data-venta-id="${r.id}" data-concepto="${c.id}" data-field="tc" style="width:70px;color:var(--muted);font-size:11.5px;${sinTc ? 'border:1.5px solid var(--red);' : ''}">
       </div></td>`;
     }
     return `<td><input class="cell recon-cell num num-fmt" type="text" inputmode="decimal" value="${fmtInputVal(entry.monto)}" data-venta-id="${r.id}" data-concepto="${c.id}" data-field="monto"></td>`;
@@ -4120,6 +4143,7 @@ async function openConceptosModal(businessId) {
     const subcuenta_id = (permiteVinculoGuardar && categoria === 'cxc') ? (document.getElementById('newConceptoSubcuentaId').value || null) : null;
     const { error } = await sb.from('fz_conceptos').insert({ business_id: businessId, nombre, categoria, es_moneda, medio, moneda_id, banco_cuenta_id, orden: 99, ...(subcuenta_id ? { subcuenta_id } : {}) });
     if (error) { toast('Error: ' + error.message, 'error'); return; }
+    if (es_moneda && permiteVinculoGuardar && !moneda_id) toast('Recuerda vincular este concepto a su caja de efectivo (menú de la derecha): así el tipo de cambio se llena solo.', 'error');
     document.getElementById('newConceptoNombre').value = '';
     document.getElementById('newConceptoMoneda').checked = false;
     renderConceptosList(businessId);
@@ -4163,6 +4187,7 @@ async function renderConceptosList(businessId) {
     <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 4px;border-bottom:1px solid var(--line);gap:10px;">
       <div style="min-width:0;">
         <strong>${escHtml(c.nombre)}</strong> <span style="color:var(--muted);font-size:12px;">— ${escHtml(CAT_LABEL[c.categoria])}${c.es_moneda ? ' · con TC' : ''}${c.categoria==='propinas' ? ' · '+(c.medio==='tarjetas'?'Tarjetas':'Efectivo') : ''}</span>
+        ${(permiteVinculo && c.categoria === 'efectivo' && c.es_moneda && !c.moneda_id) ? `<div style="font-size:11.5px;color:var(--red);margin-top:2px;">Sin caja vinculada: el tipo de cambio se captura a mano y no se llena solo.</div>` : ''}
       </div>
       ${(permiteVinculo && c.categoria === 'efectivo') ? `<select class="cell concepto-moneda-vinculo" data-id="${c.id}" style="max-width:170px;flex-shrink:0;">
         <option value="">— no vincular —</option>
@@ -4202,10 +4227,78 @@ async function renderConceptosList(businessId) {
   box.querySelectorAll('.concepto-del').forEach(btn => {
     btn.addEventListener('click', async () => {
       const cc = conceptos.find(c => c.id === btn.dataset.id); if (!confirm(`¿Eliminar el concepto «${cc ? cc.nombre : ''}»? Las cifras ya capturadas con él dejarán de verse en Ventas.`)) return;
-      await sb.from('fz_conceptos').delete().eq('id', btn.dataset.id);
+      const cand = await candadoBorrarConcepto(businessId, cc || { id: btn.dataset.id, nombre: '' });
+      if (!cand.ok) { renderConceptosList(businessId); return; }
+      const { error: errDel } = await sb.from('fz_conceptos').delete().eq('id', btn.dataset.id);
+      if (errDel) { toast('No se pudo eliminar el concepto: ' + errDel.message, 'error'); return; }
       renderConceptosList(businessId);
     });
   });
+}
+
+/* ---------- 06.88 — Candado al borrar un concepto de Ventas ----------
+   Un concepto con vínculo a Bancos/Efectivo crea depósitos automáticos (tipo «venta_conciliada») ligados a su id. Si se borra el concepto y
+   esos depósitos se quedan, la caja/banco conserva dinero que Ventas ya no respalda (y si se vuelve a crear el concepto con el mismo nombre
+   se duplica el depósito: es lo que pasó con el EURO de Danzhaus). Aquí se pregunta qué hacer con ellos ANTES de borrar el concepto. */
+async function candadoBorrarConcepto(businessId, cc) {
+  let deps = [];
+  try {
+    const [bq, eq] = await Promise.all([
+      fetchTodasLasPaginas(() => sb.from('fz_bancos_mov').select('id,fecha,depositos,tipo_entrada').eq('business_id', businessId).eq('concepto_venta_id', cc.id).order('id')),
+      fetchTodasLasPaginas(() => sb.from('fz_efectivo_mov').select('id,fecha,depositos,tipo_entrada').eq('business_id', businessId).eq('concepto_venta_id', cc.id).order('id')),
+    ]);
+    if (bq.error || eq.error) throw (bq.error || eq.error);
+    deps = [...(bq.data || []).map(d => ({ ...d, tabla: 'fz_bancos_mov', lugar: 'Bancos' })), ...(eq.data || []).map(d => ({ ...d, tabla: 'fz_efectivo_mov', lugar: 'Efectivo' }))].sort((a, b) => String(a.fecha).localeCompare(String(b.fecha)));
+  } catch (e) {
+    toast('No se pudo revisar si «' + cc.nombre + '» tiene depósitos automáticos; no se eliminó el concepto. ' + (e.message || ''), 'error');
+    return { ok: false };
+  }
+  if (!deps.length) return { ok: true };
+  const total = deps.reduce((s, d) => s + (Number(d.depositos) || 0), 0);
+  const accion = await new Promise((resolve) => {
+    const bg = document.createElement('div'); bg.className = 'modal-bg show'; bg.style.zIndex = '980';
+    bg.innerHTML = `<div class="modal" style="width:min(520px,94vw);">
+      <h3>Este concepto ya creó depósitos</h3>
+      <p style="font-size:13px;margin:10px 0;">«${escHtml(cc.nombre)}» tiene <strong>${deps.length}</strong> depósito${deps.length === 1 ? '' : 's'} automático${deps.length === 1 ? '' : 's'} en Bancos/Efectivo (suman ${fmt(total)} en la moneda de su cuenta):</p>
+      <ul style="font-size:12.5px;margin:0 0 12px 18px;padding:0;color:var(--muted);">${deps.slice(0, 6).map(d => `<li>${escHtml(fechaCorta(d.fecha))} · ${escHtml(d.lugar)} · ${fmt(d.depositos)}${d.tipo_entrada !== 'venta_conciliada' ? ' · (ya no es automático)' : ''}</li>`).join('')}${deps.length > 6 ? `<li>… y ${deps.length - 6} más</li>` : ''}</ul>
+      <label style="display:flex;gap:8px;align-items:flex-start;font-size:13px;margin-bottom:8px;cursor:pointer;"><input type="radio" name="candConcAccion" value="eliminar" checked style="margin-top:3px;"><span><strong>Eliminar también esos depósitos</strong> (recomendado). La caja/banco baja lo mismo que Ventas deja de reconocer. Los que tengan archivos adjuntos, estén en un periodo cerrado o ya no sean automáticos <em>no</em> se tocan y, si hay alguno, el concepto no se elimina.</span></label>
+      <label style="display:flex;gap:8px;align-items:flex-start;font-size:13px;margin-bottom:12px;cursor:pointer;"><input type="radio" name="candConcAccion" value="conservar" style="margin-top:3px;"><span><strong>Conservarlos.</strong> Quedarán en la caja/banco sin una venta que los respalde: el Balance mostrará la diferencia en «Ventas pendientes de depositar».</span></label>
+      <div class="modal-actions"><button class="btn btn-ghost" id="candConcCancelar">Cancelar</button><button class="btn btn-gold" id="candConcOk">Continuar</button></div></div>`;
+    document.body.appendChild(bg);
+    const cerrar = (r) => { document.removeEventListener('keydown', esc, true); bg.remove(); resolve(r); }, esc = (e) => { if (e.key === 'Escape') { e.stopPropagation(); cerrar('cancelar'); } };
+    document.addEventListener('keydown', esc, true);
+    bg.querySelector('#candConcCancelar').addEventListener('click', () => cerrar('cancelar'));
+    bg.querySelector('#candConcOk').addEventListener('click', () => cerrar(bg.querySelector('input[name=candConcAccion]:checked').value));
+    bg.querySelector('#candConcCancelar').focus();
+  });
+  if (accion === 'cancelar') return { ok: false };
+  if (accion === 'conservar') {
+    registrarAuditoria(businessId, 'eliminar', 'Ventas', `Concepto «${cc.nombre}» eliminado conservando ${deps.length} depósito(s) automático(s) por ${fmt(total)}`);
+    return { ok: true };
+  }
+  // eliminar: primero se revisa TODO; si alguno no se puede tocar, no se borra nada
+  const noTocar = [];
+  for (const d of deps) {
+    if (d.tipo_entrada !== 'venta_conciliada') { noTocar.push(`${fechaCorta(d.fecha)} ${d.lugar} ${fmt(d.depositos)}: ya no es un depósito automático`); continue; }
+    if (await periodoEstaCerrado(businessId, d.fecha)) { noTocar.push(`${fechaCorta(d.fecha)} ${d.lugar} ${fmt(d.depositos)}: periodo cerrado`); continue; }
+    const { data: adj } = await sb.from('fz_adjuntos').select('id').eq('tabla', d.tabla).eq('registro_id', d.id).limit(1);
+    if ((adj || []).length) noTocar.push(`${fechaCorta(d.fecha)} ${d.lugar} ${fmt(d.depositos)}: tiene archivos adjuntos`);
+  }
+  if (noTocar.length) {
+    alert(`No se eliminó el concepto «${cc.nombre}». Estos depósitos no se pueden borrar automáticamente:\n\n• ${noTocar.join('\n• ')}\n\nRevísalos primero (reabre el periodo, quita los adjuntos o conviértelos manualmente) o elige «Conservarlos».`);
+    return { ok: false };
+  }
+  let borrados = 0;
+  for (const d of deps) {
+    const snap = await eliminadoLeer(d.tabla, d.id, businessId);
+    const { error } = await sb.from(d.tabla).delete().eq('id', d.id);
+    if (error) { toast(`Se detuvo: no se pudo eliminar un depósito (${error.message}). ${borrados ? 'Ya se eliminaron ' + borrados + '.' : ''} El concepto no se eliminó.`, 'error'); return { ok: false }; }
+    borrados++;
+    await eliminadoGuardar(snap, `Depósito automático de Ventas (${cc.nombre}) ${d.fecha} por ${fmt(d.depositos)} — se eliminó junto con el concepto`);
+  }
+  registrarAuditoria(businessId, 'eliminar', 'Ventas', `Concepto «${cc.nombre}» eliminado junto con ${borrados} depósito(s) automático(s) por ${fmt(total)}`);
+  toast(`Se eliminaron ${borrados} depósito${borrados === 1 ? '' : 's'} automático${borrados === 1 ? '' : 's'} del concepto.`);
+  return { ok: true };
 }
 
 /* ---------- Modal: categorías de venta (lo vendido) ---------- */
@@ -30095,7 +30188,7 @@ function busquedaPintar(cargandoServidor) {
 // El respaldo anterior por negocio (Excel/JSON) cubre solo 14 de estas tablas; este las cubre todas.
 // ============================================================================================================
 // Versión de la app: se muestra al final de Configuración y va también en index.html como app.js?v=… para que los navegadores (sobre todo el iPhone) bajen la copia nueva en cada entrega.
-const APP_VERSION = '2026-11-06.87';
+const APP_VERSION = '2026-11-06.88';
 // ===== Direcciones propias por pantalla (2026-11-05.3) ============================================================
 // /negocio/pantalla[/subvista][?mes=AAAA-MM]. La dirección se CONSTRUYE del estado de la app y el estado se RESTAURA de la dirección:
 // por eso Regresar/Adelante, recargar y abrir un enlace funcionan sin tocar cada pantalla. Solo se activa en la raíz del sitio.
