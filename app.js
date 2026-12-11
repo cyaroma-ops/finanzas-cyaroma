@@ -17586,14 +17586,23 @@ async function cambiarCuentaMovimiento(table, rowIn, onDone, opts) {
   if (!row) { toast('No se encontró el movimiento.', 'error'); return false; }
   const bizId = row.business_id;
   if (await bloqueadoPorCierre(bizId, row.fecha)) return false;
-  if (row.traspaso_id || row.tipo_salida === 'traspaso' || row.tipo_entrada === 'traspaso') return aviso('Este movimiento es parte de un traspaso: su cuenta es parte de la operación y no se puede cambiar. Si fue un error, elimina el traspaso y captúralo de nuevo.');
-  if (facturaIdsDe(row).length || facturaIdsClienteDe(row).length || ['proveedor', 'cliente'].includes(row.tipo_salida) || row.tipo_entrada === 'cliente' || row.venta_id) return aviso('Este movimiento está ligado a facturas (pago o cobro) o a una venta, y cambiar su cuenta alteraría esos registros. Para moverlo, elimínalo y captúralo de nuevo en la cuenta correcta (lo eliminado queda en Auditoría → Eliminados).');
-  if (!esEf && row.conciliado) return aviso('Este movimiento ya está conciliado con el estado de cuenta del banco, así que no se puede cambiar de cuenta.');
+  // 06.90 — Gasto con varios conceptos: se mueve el grupo COMPLETO (o ninguno). Antes se movía solo el renglón tocado y el gasto quedaba partido entre dos cuentas.
+  let miembros = [row];
+  if (row.gasto_grupo_id) {
+    const { data: gm, error: egm } = await sb.from(table).select('*').eq('gasto_grupo_id', row.gasto_grupo_id).eq('business_id', bizId).order('created_at');
+    if (egm) { toast('No se pudieron leer los conceptos del gasto; no se cambió nada.', 'error'); return false; }
+    miembros = (gm || []).some(m => m.id === row.id) ? gm : [row, ...(gm || [])];
+  }
+  const esGrupo = miembros.length > 1;
+  for (const m of miembros) { if (m.id !== row.id && await bloqueadoPorCierre(bizId, m.fecha)) return false; }
+  if (miembros.some(r => (r.traspaso_id || r.tipo_salida === 'traspaso' || r.tipo_entrada === 'traspaso'))) return aviso('Este movimiento es parte de un traspaso: su cuenta es parte de la operación y no se puede cambiar. Si fue un error, elimina el traspaso y captúralo de nuevo.');
+  if (miembros.some(r => (facturaIdsDe(r).length || facturaIdsClienteDe(r).length || ['proveedor', 'cliente'].includes(r.tipo_salida) || r.tipo_entrada === 'cliente' || r.venta_id))) return aviso('Este movimiento está ligado a facturas (pago o cobro) o a una venta, y cambiar su cuenta alteraría esos registros. Para moverlo, elimínalo y captúralo de nuevo en la cuenta correcta (lo eliminado queda en Auditoría → Eliminados).');
+  if (!esEf && miembros.some(r => r.conciliado)) return aviso('Este movimiento ya está conciliado con el estado de cuenta del banco, así que no se puede cambiar de cuenta.');
   const ligas = await Promise.all([
-    sb.from('fz_pagos_aplicados').select('id').eq('origen_tabla', table).eq('origen_id', row.id).limit(1),
-    sb.from('fz_cobros_aplicados').select('id').eq('origen_tabla', table).eq('origen_id', row.id).limit(1),
-    sb.from('fz_aplicaciones_pago_fiscal').select('id').eq('origen_tabla', table).eq('origen_id', row.id).limit(1),
-    sb.from('fz_proveedores').select('id').eq('origen_tabla', table).eq('origen_id', row.id).limit(1),
+    sb.from('fz_pagos_aplicados').select('id').eq('origen_tabla', table).in('origen_id', miembros.map(m => m.id)).limit(1),
+    sb.from('fz_cobros_aplicados').select('id').eq('origen_tabla', table).in('origen_id', miembros.map(m => m.id)).limit(1),
+    sb.from('fz_aplicaciones_pago_fiscal').select('id').eq('origen_tabla', table).in('origen_id', miembros.map(m => m.id)).limit(1),
+    sb.from('fz_proveedores').select('id').eq('origen_tabla', table).in('origen_id', miembros.map(m => m.id)).limit(1),
   ]);
   if (ligas.some(r => r.error)) { toast('No se pudo comprobar si el movimiento está ligado a otros registros; no se cambió nada.', 'error'); return false; }
   if (ligas.some(r => (r.data || []).length)) return aviso('Este movimiento tiene pagos, cobros o créditos aplicados, y cambiar su cuenta alteraría esos registros. Para moverlo, elimínalo y captúralo de nuevo en la cuenta correcta.');
@@ -17602,6 +17611,7 @@ async function cambiarCuentaMovimiento(table, rowIn, onDone, opts) {
   const cod = (c) => esEf ? codigoDeCaja(c) : String(c.moneda || 'MXN').toUpperCase();
   const actual = (cuentas || []).find(c => c.id === row[col]);
   if (!actual) { toast('No se encontró la cuenta actual del movimiento.', 'error'); return false; }
+  if (miembros.some(m => { const c = (cuentas || []).find(x => x.id === m[col]); return !c || cod(c) !== cod(actual); })) return aviso('Los conceptos de este gasto están en cuentas de monedas distintas; no se puede moverlos juntos. No se cambió nada.');
   const destinos = (cuentas || []).filter(c => c.id !== actual.id && c.activo !== false && cod(c) === cod(actual));
   if (!destinos.length) return aviso(`No hay otra ${esEf ? 'caja' : 'cuenta de banco'} en ${cod(actual)} a la que moverlo (solo se permite entre cuentas de la misma moneda).`);
   let concsPosteriores = new Set();
@@ -17609,12 +17619,12 @@ async function cambiarCuentaMovimiento(table, rowIn, onDone, opts) {
     const { data: cs } = await sb.from('fz_conciliaciones_bancarias').select('cuenta_id, fecha_corte').eq('business_id', bizId).in('cuenta_id', [actual.id, ...destinos.map(d => d.id)]).gte('fecha_corte', row.fecha);
     concsPosteriores = new Set((cs || []).map(c => c.cuenta_id));
   }
-  const monto = Number(row.cargos) > 0 ? Number(row.cargos) : Number(row.depositos) || 0;
+  const monto = miembros.reduce((s, m) => s + (Number(m.cargos) > 0 ? Number(m.cargos) : Number(m.depositos) || 0), 0);
   const destinoId = await new Promise((resolve) => {
     const bg = document.createElement('div'); bg.className = 'modal-bg show'; bg.style.zIndex = '450';
     bg.innerHTML = `<div class="modal" style="width:min(460px,92vw);" role="dialog" aria-modal="true">
       <h3>Cambiar de cuenta</h3>
-      <div style="font-size:13px;margin:10px 0;line-height:1.5;"><strong>${escHtml(row.descripcion || row.proveedor || '(sin descripción)')}</strong><br>${escHtml(row.fecha || '')} · ${Number(row.cargos) > 0 ? 'Salida' : 'Entrada'} de <strong>${fmt(monto)}</strong><br>Hoy está en: <strong>${escHtml((esEf ? 'Caja — ' : 'Banco — ') + actual.nombre)}</strong> (${escHtml(cod(actual))})</div>
+      <div style="font-size:13px;margin:10px 0;line-height:1.5;"><strong>${escHtml(row.descripcion || row.proveedor || '(sin descripción)')}</strong><br>${escHtml(row.fecha || '')} · ${Number(row.cargos) > 0 ? 'Salida' : 'Entrada'} de <strong>${fmt(monto)}</strong>${esGrupo ? ` <span style="color:var(--muted);">(gasto con ${miembros.length} conceptos: se pasan todos juntos)</span>` : ''}<br>Hoy está en: <strong>${escHtml((esEf ? 'Caja — ' : 'Banco — ') + actual.nombre)}</strong> (${escHtml(cod(actual))})</div>
       <div class="field"><label>Pasarlo a</label><select id="ccDestino">${destinos.map(d => `<option value="${escAttr(d.id)}">${escHtml((esEf ? 'Caja — ' : 'Banco — ') + d.nombre)}</option>`).join('')}</select></div>
       <p style="font-size:12.5px;color:var(--muted);margin:0 0 8px;">Cambia solo la cuenta; el importe, la fecha y lo demás no se tocan. Los saldos de las dos cuentas se ajustan solos. Queda registrado en Auditoría.${opts.desdeModal ? ' Si editaste otros datos en esta ventana sin guardar, se descartan.' : ''}</p>
       <div id="ccAviso" style="display:none;font-size:12.5px;background:#fff6e0;border-left:4px solid #d9a441;padding:7px 10px;border-radius:4px;margin-bottom:8px;">Esta cuenta tiene una conciliación bancaria con corte igual o posterior a la fecha del movimiento. Esa conciliación ya guardada <strong>no se recalcula</strong>: revísala después.</div>
@@ -17632,10 +17642,10 @@ async function cambiarCuentaMovimiento(table, rowIn, onDone, opts) {
   });
   if (!destinoId) return false;
   const destino = destinos.find(d => d.id === destinoId);
-  const { error } = await sb.from(table).update({ [col]: destinoId }).eq('id', row.id);
+  const { error } = await sb.from(table).update({ [col]: destinoId }).in('id', miembros.map(m => m.id));
   if (error) { toast('No se pudo cambiar de cuenta: ' + error.message, 'error'); return false; }
-  registrarAuditoria(bizId, 'editar', esEf ? 'Efectivo' : 'Bancos', `Cambió de cuenta · movimiento ${row.fecha} · ${row.descripcion || row.proveedor || ''} · ${fmt(monto)}: ${(esEf ? 'Caja — ' : 'Banco — ') + actual.nombre} → ${(esEf ? 'Caja — ' : 'Banco — ') + destino.nombre}`);
-  toast(`Movimiento pasado a ${destino.nombre}.`);
+  registrarAuditoria(bizId, 'editar', esEf ? 'Efectivo' : 'Bancos', `Cambió de cuenta · ${esGrupo ? 'gasto de ' + miembros.length + ' conceptos' : 'movimiento'} ${row.fecha} · ${row.descripcion || row.proveedor || ''} · ${fmt(monto)}: ${(esEf ? 'Caja — ' : 'Banco — ') + actual.nombre} → ${(esEf ? 'Caja — ' : 'Banco — ') + destino.nombre}`);
+  toast(esGrupo ? `Gasto de ${miembros.length} conceptos pasado a ${destino.nombre}.` : `Movimiento pasado a ${destino.nombre}.`);
   if (onDone) onDone();
   return true;
 }
@@ -30191,7 +30201,7 @@ function busquedaPintar(cargandoServidor) {
 // El respaldo anterior por negocio (Excel/JSON) cubre solo 14 de estas tablas; este las cubre todas.
 // ============================================================================================================
 // Versión de la app: se muestra al final de Configuración y va también en index.html como app.js?v=… para que los navegadores (sobre todo el iPhone) bajen la copia nueva en cada entrega.
-const APP_VERSION = '2026-11-06.89';
+const APP_VERSION = '2026-11-06.90';
 // ===== Direcciones propias por pantalla (2026-11-05.3) ============================================================
 // /negocio/pantalla[/subvista][?mes=AAAA-MM]. La dirección se CONSTRUYE del estado de la app y el estado se RESTAURA de la dirección:
 // por eso Regresar/Adelante, recargar y abrir un enlace funcionan sin tocar cada pantalla. Solo se activa en la raíz del sitio.
