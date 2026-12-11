@@ -20018,7 +20018,7 @@ async function renderMonedaLedger(moneda, businessId, conceptosEfectivo) {
         <td data-rol="secundario">${celdaTerceroLedger(r, r.tipoDoc === 'poliza' ? r.terceroLinea : r.proveedor, r.tipoDoc !== 'poliza')}</td>
         <td data-rol="estado" class="ledger-saldo-movil"><span class="ledger-saldo-label">Saldo</span> ${fmtNum(saldo)}</td>
         <td data-rol="meta" class="ledger-input-detalle">${textoLedger(r.tipoDoc === 'poliza' ? r.conceptoLinea : r.descripcion)}</td>
-        <td class="ledger-input-detalle">${textoLedger(facturaDe(r, false))}</td>
+        <td class="ledger-input-detalle">${textoFacturaLedger(facturaDe(r, false))}</td>
         <td class="ledger-input-detalle">${escHtml(moneda.nombre)}</td>
         <td class="num ledger-input-detalle">${fmtNum(r.depositos)}</td>
         <td class="num ledger-input-detalle">${fmtNum(r.cargos)}</td>
@@ -20040,7 +20040,7 @@ async function renderMonedaLedger(moneda, businessId, conceptosEfectivo) {
       <td data-rol="secundario">${celdaTerceroLedger(r, r.proveedor, false)}</td>
       <td data-rol="estado" class="ledger-saldo-movil"><span class="ledger-saldo-label">Saldo</span> ${fmtNum(saldo)}</td>
       <td data-rol="meta" class="ledger-input-detalle">${celdaConceptoGrupo(r, (r.descripcion || '') + (r.gasto_detalle ? ' — ' + r.gasto_detalle : ''))}</td>
-      <td class="ledger-input-detalle">${textoLedger(facturaDe(r, false))}</td>
+      <td class="ledger-input-detalle">${textoFacturaLedger(facturaDe(r, false))}</td>
       <td class="ledger-input-detalle"><span class="mf-badge-moneda">${escHtml(moneda.nombre)}</span></td>
       <td class="num ledger-input-detalle">${fmtNum(r.depositos)}</td>
       <td class="num ledger-input-detalle">${fmtNum(r.cargos)}</td>
@@ -20440,7 +20440,7 @@ async function renderBancoLedger(cuentaId, businessId, conceptosTarjetas) {
         <td data-rol="secundario">${celdaTerceroLedger(m, m.tipoDoc === 'poliza' ? m.terceroLinea : m.concepto, m.tipoDoc !== 'poliza')}</td>
         <td data-rol="estado" class="ledger-saldo-movil"><span class="ledger-saldo-label">Saldo</span> ${escHtml(pfxBanco)} ${fmt(saldo)}</td>
         <td class="ledger-input-detalle">${textoLedger(m.tipoDoc === 'poliza' ? m.conceptoLinea : m.descripcion)}</td>
-        <td class="ledger-input-detalle">${textoLedger(facturaDe(m, true))}</td>
+        <td class="ledger-input-detalle">${textoFacturaLedger(facturaDe(m, true))}</td>
         <td class="ledger-input-detalle">${escHtml(monedaCuentaBanco)}</td>
         <td class="num ledger-input-detalle">${fmtNum(m.depositos)}</td>
         <td class="num ledger-input-detalle">${fmtNum(m.cargos)}</td>
@@ -20463,7 +20463,7 @@ async function renderBancoLedger(cuentaId, businessId, conceptosTarjetas) {
       <td data-rol="secundario">${celdaTerceroLedger(m, m.proveedor, false)}</td>
       <td data-rol="estado" class="ledger-saldo-movil"><span class="ledger-saldo-label">Saldo</span> ${escHtml(pfxBanco)} ${fmt(saldo)}</td>
       <td class="ledger-input-detalle">${celdaConceptoGrupo(m, (m.concepto || m.descripcion || '') + (m.gasto_detalle ? ' — ' + m.gasto_detalle : ''))}</td>
-      <td class="ledger-input-detalle">${textoLedger(facturaDe(m, true))}</td>
+      <td class="ledger-input-detalle">${textoFacturaLedger(facturaDe(m, true))}</td>
       <td class="ledger-input-detalle"><span class="mf-badge-moneda">${escHtml(monedaCuentaBanco)}</span></td>
       <td class="num ledger-input-detalle">${fmtNum(m.depositos)}</td>
       <td class="num ledger-input-detalle">${fmtNum(m.cargos)}</td>
@@ -26743,6 +26743,9 @@ async function prepararFacturasLedger(filas) {
   };
 }
 const textoLedger = (t) => t ? escHtml(t) : '<span style="color:var(--muted);">—</span>';
+// Columna «Factura» de Bancos/Efectivo: cuando trae muchas referencias (pago a varias facturas) la celda se recorta con «…» en pantalla
+// y el texto completo queda en el tooltip. El texto completo SIGUE en el DOM (Excel/PDF lo leen con textContent) y al imprimir se muestra entero.
+const textoFacturaLedger = (t) => { const s = String(t == null ? '' : t).trim(); return s ? `<span class="ledger-factura" title="${escAttr(s)}">${escHtml(s)}</span>` : '<span style="color:var(--muted);">—</span>'; };
 // Ayuda en un icono «ⓘ»: el texto aparece al pasar el ratón, al enfocar con el teclado o al tocar (celular). Texto siempre escapado.
 const infoTipHtml = (texto) => `<span class="info-tip" tabindex="0" role="button" aria-label="Información"><span aria-hidden="true">ⓘ</span><span class="info-tip-texto" role="tooltip">${escHtml(texto)}</span></span>`;
 // Celda «Tercero»: el tercero real (o «—»). En celular, si no hay tercero o es una póliza, se añade el tipo para no perder el origen.
@@ -30188,7 +30191,7 @@ function busquedaPintar(cargandoServidor) {
 // El respaldo anterior por negocio (Excel/JSON) cubre solo 14 de estas tablas; este las cubre todas.
 // ============================================================================================================
 // Versión de la app: se muestra al final de Configuración y va también en index.html como app.js?v=… para que los navegadores (sobre todo el iPhone) bajen la copia nueva en cada entrega.
-const APP_VERSION = '2026-11-06.88';
+const APP_VERSION = '2026-11-06.89';
 // ===== Direcciones propias por pantalla (2026-11-05.3) ============================================================
 // /negocio/pantalla[/subvista][?mes=AAAA-MM]. La dirección se CONSTRUYE del estado de la app y el estado se RESTAURA de la dirección:
 // por eso Regresar/Adelante, recargar y abrir un enlace funcionan sin tocar cada pantalla. Solo se activa en la raíz del sitio.
