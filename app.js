@@ -3896,6 +3896,7 @@ async function renderVentas() {
       if (row && await bloqueadoPorCierre(b.id, row.fecha)) { renderVentas(); return; }
       const rd = { ...(row.recon_data || {}) };
       const montoVal = leerMonto(inp.value);
+      if (field === 'tc') { renderVentas(); return; } // 06.91: el TC no se edita aquí (campo bloqueado); defensa por si se fuerza
       if (field === 'tc') registrarAuditoria(b.id, 'editar', 'Ventas', `Tipo de cambio de la venta del ${row.fecha} (${(conceptos.find(c => c.id === conceptoId) || {}).nombre || ''}): ${((rd[conceptoId] || {}).tc) ?? 'vigente'} → ${montoVal}`);
       rd[conceptoId] = { ...(rd[conceptoId] || {}), [field]: montoVal };
       // 06.88: una divisa sin tipo de cambio guardado cuenta como $0. Si se captura el monto y no hay TC, se guarda el vigente de la caja vinculada (igual que la captura del día).
@@ -3905,7 +3906,7 @@ async function renderVentas() {
         if (cTc && cTc.es_moneda && montoVal && !(Number(rd[conceptoId].tc) > 0)) {
           const tcAuto = await tcVigenteParaConcepto(b.id, cTc, row.fecha);
           if (tcAuto > 0) rd[conceptoId].tc = tcAuto;
-          else avisoTc = `«${cTc.nombre}» no tiene caja vinculada o su caja no tiene tipo de cambio: escribe el tipo de cambio en la cajita de abajo; mientras no esté, ese monto cuenta como $0.`;
+          else { toast(`«${cTc.nombre}» no tiene caja vinculada o su caja no tiene tipo de cambio, así que no se puede capturar el monto en divisa. Vincula el concepto a una caja con tipo de cambio (⚙ Conceptos / Configuración › Divisas y tipos de cambio).`, 'error'); renderVentas(); return; }
         }
       }
       const { error: e4 } = await sb.from('fz_ventas').update({ recon_data: rd }).eq('id', ventaId);
@@ -4081,11 +4082,11 @@ function ventasRowHtml(r, conceptosVenta, porCat, recibidoCats, conceptosSistema
   const cellForRecon = (c) => {
     const entry = rd[c.id] || {};
     if (c.es_moneda) {
-      const tcBloq = !!(c.moneda_id && !puede('editar_tc_operacion'));
+      const tcBloq = true; // 06.91: el TC de Ventas nunca se teclea: sale de la caja vinculada (Configuración › Divisas y tipos de cambio); sin caja/TC no se captura el monto
       const sinTc = entry.monto != null && Number(entry.monto) !== 0 && !(Number(entry.tc) > 0); // monto sin tipo de cambio guardado: cuenta como $0
       return `<td><div style="display:flex;flex-direction:column;gap:2px;">
         <input class="cell recon-cell num num-fmt" type="text" inputmode="decimal" placeholder="monto" value="${entry.monto != null ? fmtInputVal(entry.monto) : ''}" data-venta-id="${r.id}" data-concepto="${c.id}" data-field="monto" style="width:70px;">
-        <input class="cell recon-cell num num-fmt${tcBloq ? ' tc-bloqueado' : ''}" type="text" inputmode="decimal" placeholder="${tcBloq ? 'TC (se llena solo)' : (c.moneda_id ? 'TC' : 'TC (a mano)')}" ${sinTc ? `title="Sin tipo de cambio: este monto cuenta como $0. ${tcBloq ? 'Vuelve a escribir el monto y el TC se llena solo.' : 'Escribe aquí el tipo de cambio.'}"` : (tcBloq ? 'title="Tipo de cambio operativo. Para cambiarlo: Configuración › Divisas y tipos de cambio."' : '')} ${tcBloq ? 'readonly' : ''} value="${entry.tc != null ? fmtInputVal(entry.tc) : ''}" data-venta-id="${r.id}" data-concepto="${c.id}" data-field="tc" style="width:70px;color:var(--muted);font-size:11.5px;${sinTc ? 'border:1.5px solid var(--red);' : ''}">
+        <input class="cell recon-cell num num-fmt${tcBloq ? ' tc-bloqueado' : ''}" type="text" inputmode="decimal" placeholder="${c.moneda_id ? '🔒 TC (se llena solo)' : '🔒 sin caja vinculada'}" ${sinTc ? `title="Sin tipo de cambio: este monto cuenta como $0. ${c.moneda_id ? 'Vuelve a escribir el monto y el TC se llena solo.' : 'Vincula el concepto a una caja con tipo de cambio (⚙ Conceptos).'}"` : (c.moneda_id ? 'title="Tipo de cambio operativo (bloqueado). Para cambiarlo: Configuración › Divisas y tipos de cambio."' : 'title="Este concepto no tiene caja vinculada: no se puede capturar monto en divisa hasta vincularlo (⚙ Conceptos)."')} ${tcBloq ? 'readonly' : ''} value="${entry.tc != null ? fmtInputVal(entry.tc) : ''}" data-venta-id="${r.id}" data-concepto="${c.id}" data-field="tc" style="width:70px;color:var(--muted);font-size:11.5px;${sinTc ? 'border:1.5px solid var(--red);' : ''}">
       </div></td>`;
     }
     return `<td><input class="cell recon-cell num num-fmt" type="text" inputmode="decimal" value="${fmtInputVal(entry.monto)}" data-venta-id="${r.id}" data-concepto="${c.id}" data-field="monto"></td>`;
@@ -16577,12 +16578,12 @@ async function openVentaDiaModal(businessId, onDone) {
   wireInputsMoneda(form);
   // 06.39: el tipo de cambio de la conciliación es el operativo vigente en la fecha del día; solo se desbloquea con la capacidad «Editar el tipo de cambio en la operación»
   const [cajasTc, vigTc] = await Promise.all([sb.from('fz_efectivo_monedas').select('*').eq('business_id', businessId).then(r => r.data || []), cargarVigenciasTC(businessId)]);
-  const tcSug = {}, desbloquea = puede('editar_tc_operacion', businessId);
+  const tcSug = {}, desbloquea = false; // 06.91: en Ventas el TC no se desbloquea para nadie
   const llenarTc = () => {
     const fch = document.getElementById('vdFecha').value || todayStr();
     form.querySelectorAll('.vd-recon-tc').forEach(inp => {
       const c = Object.values(porCat).flat().find(x => x.id === inp.dataset.id), caja = c && cajasTc.find(x => x.id === c.moneda_id);
-      if (!caja) return;   // sin caja de esa divisa no hay de dónde sugerirlo: queda editable como antes
+      if (!caja) { inp.value = ''; inp.readOnly = true; inp.placeholder = '🔒 sin caja vinculada'; inp.title = 'Este concepto no tiene caja vinculada: no se puede capturar monto en divisa hasta vincularlo (⚙ Conceptos).'; inp.classList.add('tc-bloqueado'); return; }   // 06.91: sin caja no hay de dónde llenarlo
       tcSug[inp.dataset.id] = tcVigenteDeCaja(vigTc, caja, fch);
       if (!desbloquea) { inp.value = fmtInputVal(tcSug[inp.dataset.id]); inp.readOnly = true; inp.title = 'Tipo de cambio operativo. Para cambiarlo: Configuración › Divisas y tipos de cambio.'; inp.classList.add('tc-bloqueado'); }
       else if (!inp.dataset.tocado) inp.value = fmtInputVal(tcSug[inp.dataset.id]);
@@ -16596,6 +16597,14 @@ async function openVentaDiaModal(businessId, onDone) {
     if (await bloqueadoPorCierre(businessId, fecha)) return;
     const venta_data = {};
     form.querySelectorAll('.vd-venta').forEach(inp => { venta_data[inp.dataset.id] = leerMonto(inp.value); });
+    // 06.91: un monto en divisa sin tipo de cambio contaría como $0: no se guarda hasta que el concepto tenga caja con TC
+    for (const inp of form.querySelectorAll('.vd-recon')) {
+      const tcI = form.querySelector(`.vd-recon-tc[data-id="${inp.dataset.id}"]`);
+      if (tcI && leerMonto(inp.value) && !(leerMonto(tcI.value) > 0)) {
+        const cc = Object.values(porCat).flat().find(x => x.id === inp.dataset.id);
+        toast(`«${cc ? cc.nombre : 'Divisa'}» no tiene caja vinculada o su caja no tiene tipo de cambio, así que no se puede guardar ese monto. Vincula el concepto a una caja con tipo de cambio.`, 'error'); return;
+      }
+    }
     const recon_data = {};
     form.querySelectorAll('.vd-recon').forEach(inp => {
       const monto = leerMonto(inp.value);
@@ -30201,7 +30210,7 @@ function busquedaPintar(cargandoServidor) {
 // El respaldo anterior por negocio (Excel/JSON) cubre solo 14 de estas tablas; este las cubre todas.
 // ============================================================================================================
 // Versión de la app: se muestra al final de Configuración y va también en index.html como app.js?v=… para que los navegadores (sobre todo el iPhone) bajen la copia nueva en cada entrega.
-const APP_VERSION = '2026-11-06.90';
+const APP_VERSION = '2026-11-06.91';
 // ===== Direcciones propias por pantalla (2026-11-05.3) ============================================================
 // /negocio/pantalla[/subvista][?mes=AAAA-MM]. La dirección se CONSTRUYE del estado de la app y el estado se RESTAURA de la dirección:
 // por eso Regresar/Adelante, recargar y abrir un enlace funcionan sin tocar cada pantalla. Solo se activa en la raíz del sitio.
