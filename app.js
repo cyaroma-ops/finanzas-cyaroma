@@ -21314,7 +21314,7 @@ async function renderProveedorDetalle(el, b) {
             ${transacciones.length ? transacciones.map(t => `<tr>
               <td>${fechaCorta(t.fecha)}</td>
               <td class="tip">${escHtml(t.etiqueta || t.tipo)}</td>
-              <td class="fac">${textoLedger(t.facturaTxt)}</td>
+              <td class="fac">${textoFacturaLedger(t.facturaTxt)}</td>
               <td class="ref">${escHtml(t.numero)}</td>
               ${hayDivisas ? `<td>${escHtml(t.moneda || 'MXN')}</td><td class="num">${t.moneda && t.moneda !== 'MXN' ? fmtTC(t.tc || 1) : '—'}</td>` : ''}
               <td class="num ${t.monto<0?'red':''}">${t.monto<0?'-':''}${hayDivisas ? fmtMon(Math.abs(t.monto), t.moneda) : fmt(Math.abs(t.monto))}</td>
@@ -21676,7 +21676,7 @@ async function renderClienteDetalle(el, b) {
               return `<tr>
                 <td>${fechaCorta(t.fecha)}</td>
                 <td class="tip">${escHtml(t.etiqueta || t.tipo)}</td>
-                <td class="fac">${textoLedger(t.facturaTxt)}</td>
+                <td class="fac">${textoFacturaLedger(t.facturaTxt)}</td>
                 <td class="ref">${escHtml(t.numero)}</td>
                 ${hayDivisas ? `<td>${escHtml(t.moneda || 'MXN')}</td><td class="num">${t.moneda && t.moneda !== 'MXN' ? fmtTC(t.tc || 1) : '—'}</td>` : ''}
                 <td class="num ${t.monto<0?'red':''}">${t.monto<0?'-':''}${hayDivisas ? fmtMon(Math.abs(t.monto), t.moneda) : fmt(Math.abs(t.monto))}</td>
